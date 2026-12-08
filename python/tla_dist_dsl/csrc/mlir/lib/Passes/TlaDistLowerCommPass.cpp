@@ -20,6 +20,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
@@ -182,14 +183,16 @@ bool usesAutoSync(Operation* op)
 template <typename NbiOp>
 class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
 public:
-    LowerNbiPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache)
-        : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache)
+    LowerNbiPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache,
+                    DenseMap<Operation*, Value>& batchStates)
+        : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache), batchStates(batchStates)
     {}
 
     LogicalResult matchAndRewrite(NbiOp operation, PatternRewriter& rewriter) const override
     {
         if (!isInsideVectorRegion(operation.getOperation()))
             return operation->emitOpError("must be nested inside a tla.vector region"), failure();
+        Value batchState = batchStates.lookup(operation.getOperation());
         constexpr bool isGet = std::is_same_v<NbiOp, GetNbiOp>;
         StringRef direction = isGet ? "get" : "put";
         StringRef transport = operation.getTransport();
@@ -299,6 +302,11 @@ public:
                 calleeName += "_" + dtype;
         }
 
+        if (batchState) {
+            calleeName = "shmem_udma_batch_" + direction.str();
+            if (srcDesc.elementType.isBF16()) calleeName += "_bfloat16_t";
+        }
+
         auto buildRuntimeMemref = [&](const ::tla::TensorDescriptor& descriptor) -> FailureOr<Value> {
             FailureOr<Value> base = ::tla::getOrMaterializeDescriptorBaseMemref(
                 rewriter, operation->getLoc(), descriptor, operation.getOperation(), baseMemrefCache);
@@ -317,7 +325,9 @@ public:
             return operation->emitOpError("failed to materialize runtime memrefs"), failure();
 
         SmallVector<Value, 40> operands = {*srcMemref, *dstMemref};
-        if (ubDesc) {
+        if (batchState) {
+            operands.push_back(batchState);
+        } else if (ubDesc) {
             auto ubMemref = transport == "mte" ?
                                 buildRuntimeMemref(*ubDesc) :
                                 buildControlBuffer(operation, *ubDesc, transport == "rdma" ? 128 : 256, rewriter);
@@ -331,11 +341,13 @@ public:
             auto ubPayload = ::tla::buildCopyPayloadForDescriptor(rewriter, operation->getLoc(), *ubDesc);
             operands.append(ubPayload.begin(), ubPayload.end());
         }
-        operands.push_back(pe);
-        if (transport == "rdma" || transport == "udma")
-            operands.push_back(operation.getQpIdx());
-        if (gmToGm)
-            operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), eventId.getInt(), 32));
+        if (!batchState) {
+            operands.push_back(pe);
+            if (transport == "rdma" || transport == "udma")
+                operands.push_back(operation.getQpIdx());
+            if (gmToGm)
+                operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), eventId.getInt(), 32));
+        }
         SmallVector<Type, 40> operandTypes;
         for (Value value : operands)
             operandTypes.push_back(value.getType());
@@ -359,6 +371,7 @@ public:
 
 private:
     DenseMap<Value, Value>& baseMemrefCache;
+    DenseMap<Operation*, Value>& batchStates;
 };
 
 class LowerShmemPtrPattern final : public OpRewritePattern<ShmemPtrOp> {
@@ -537,6 +550,70 @@ public:
     }
 };
 
+// Expand scopes once, preserving the structured body and a private per-AIV state
+// dominating every dynamic loop/conditional. No backend queue state is global.
+LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& batchStates)
+{
+    SmallVector<RmaBatchOp> batches;
+    module.walk([&](RmaBatchOp batch) { batches.push_back(batch); });
+    for (auto batch : batches) {
+        if (failed(batch.verify())) return failure();
+        PatternRewriter rewriter(module.getContext());
+        rewriter.setInsertionPoint(batch);
+        Location loc = batch.getLoc();
+        auto ubOp = batch.getUbTensor().getDefiningOp<::tla::TensorDescOp>();
+        if (!ubOp) return batch.emitOpError("expected UB tensor_desc operand");
+        auto desc = ::tla::descriptorFromTensorDescOp(ubOp);
+        if (failed(desc)) return batch.emitOpError("failed to decode UB descriptor");
+        auto scratch = buildControlBuffer(batch, *desc, 64LL * batch.getMaxWqes(), rewriter);
+        if (failed(scratch)) return failure();
+        auto function = batch->getParentOfType<func::FuncOp>();
+        if (!function || function.empty()) return batch.emitOpError("expected an enclosing AIV function");
+        Value state;
+        {
+            OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(&function.getBody().front());
+            Value eight = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(8));
+            state = rewriter.create<LLVM::AllocaOp>(loc,
+                LLVM::LLVMPointerType::get(module.getContext()), rewriter.getI64Type(), eight, 8);
+        }
+        SmallVector<Value> initArgs = {state, *scratch, batch.getPe(), batch.getQpIdx(),
+            rewriter.create<arith::ConstantIntOp>(loc, batch.getMaxWqes(), 32),
+            rewriter.create<arith::ConstantIntOp>(loc, batch.getEventId(), 32)};
+        SmallVector<Type> types;
+        for (auto arg : initArgs) types.push_back(arg.getType());
+        auto init = getOrCreateAivRuntimeCall(module, "shmem_udma_batch_begin", types);
+        rewriter.create<func::CallOp>(loc, init, initArgs);
+        bool get = false;
+        SmallVector<Operation*> copies;
+        batch.walk([&](Operation* op) {
+            if (isa<BatchGetNbiOp, BatchPutNbiOp>(op)) copies.push_back(op);
+        });
+        for (auto* copy : copies) {
+            bool isGet = isa<BatchGetNbiOp>(copy);
+            get |= isGet;
+            rewriter.setInsertionPoint(copy);
+            OperationState replacement(copy->getLoc(), isGet ? "tla_dist.get_nbi" : "tla_dist.put_nbi");
+            replacement.addOperands({copy->getOperand(0), copy->getOperand(1), batch.getPe(),
+                                     batch.getQpIdx(), batch.getUbTensor()});
+            replacement.addAttribute("transport", batch.getTransportAttr());
+            replacement.addAttribute("event_id", batch.getEventIdAttr());
+            auto* immediate = rewriter.create(replacement);
+            batchStates[immediate] = state;
+            rewriter.eraseOp(copy);
+        }
+        rewriter.setInsertionPoint(batch);
+        auto end = batch.getBody().front().getTerminator();
+        rewriter.eraseOp(end);
+        rewriter.inlineBlockBefore(&batch.getBody().front(), batch);
+        auto finish = getOrCreateAivRuntimeCall(module,
+            get ? "shmem_udma_batch_end_get" : "shmem_udma_batch_end_put", {state.getType()});
+        rewriter.create<func::CallOp>(loc, finish, ValueRange{state});
+        rewriter.eraseOp(batch);
+    }
+    return success();
+}
+
 class ValidateCommAutoSyncPass final : public PassWrapper<ValidateCommAutoSyncPass, OperationPass<ModuleOp>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ValidateCommAutoSyncPass)
@@ -547,7 +624,7 @@ public:
     {
         WalkResult result = getOperation().walk([&](Operation* operation) {
             auto transport = operation->getAttrOfType<StringAttr>("transport");
-            bool needsExplicitSync = isa<QuietOp>(operation) ||
+            bool needsExplicitSync = isa<QuietOp, RmaBatchOp>(operation) ||
                                      (isa<GetNbiOp, PutNbiOp>(operation) && transport && transport.getValue() != "mte");
             if (needsExplicitSync && usesAutoSync(operation)) {
                 operation->emitOpError("RDMA/UDMA requires explicit synchronization");
@@ -583,7 +660,7 @@ public:
             reservations.insert(entries.begin(), entries.end());
         }
         module.walk([&](Operation* op) {
-            bool copy = isa<GetNbiOp, PutNbiOp>(op);
+            bool copy = isa<GetNbiOp, PutNbiOp, RmaBatchOp>(op);
             if (!copy && !isa<QuietOp>(op))
                 return;
             IntegerAttr eventId = op->getAttrOfType<IntegerAttr>("event_id");
@@ -627,12 +704,17 @@ public:
     {
         registry.insert<
             TlaDistDialect, arith::ArithDialect, func::FuncDialect, memref::MemRefDialect, ::tla::TlaDialect,
-            hivm::HIVMDialect>();
+            hivm::HIVMDialect, LLVM::LLVMDialect>();
     }
 
     void runOnOperation() override
     {
         ModuleOp module = getOperation();
+        DenseMap<Operation*, Value> batchStates;
+        if (failed(expandRmaBatches(module, batchStates))) {
+            signalPassFailure();
+            return;
+        }
         bool hasCommunication = false;
         for (auto function : module.getOps<func::FuncOp>()) {
             if (!function->removeAttr(kCommKernelAttr) && !containsCommunication(function))
@@ -653,7 +735,7 @@ public:
             return;
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
-        patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
+        patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache, batchStates);
         patterns.add<
             LowerQuietPattern, LowerCollectivePattern<SyncOp>, LowerCollectivePattern<SyncAllOp>,
             LowerCollectivePattern<BarrierOp>, LowerCollectivePattern<BarrierAllOp>>(&getContext());

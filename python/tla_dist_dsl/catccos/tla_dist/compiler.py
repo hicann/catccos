@@ -111,6 +111,12 @@ def _fusion_cache_key(compute_key: str) -> str:
 def compile(func: Any, *args: Any, **kwargs: Any) -> JitCompiledFunction:
     """Compile a kernel whose specialized IR contains communication operations."""
     kernel, samples, options = bind_compile_call(func, args, kwargs)
+    from catlass.execution_lowering import TlaLoweringError
+
+    from ._batch_scope import validate_kernel_batches
+    from .rma import batch
+
+    validate_kernel_batches(kernel.fn, batch, TlaLoweringError)
     return _compile_fusion(kernel, samples, execution.compile_option_from_kwargs(options))
 
 

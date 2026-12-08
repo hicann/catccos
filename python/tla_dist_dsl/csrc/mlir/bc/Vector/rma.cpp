@@ -15,48 +15,33 @@
 #include "catccos/comm/tile/tile_remote_copy.hpp"
 #include "catccos/detail/remote_copy_type.hpp"
 #include "shmem.h"
+#include "udma_batch.h"
+#include "network_segments.h"
+
+template <bool Get, bool Rdma>
+struct ImmediateSegment {
+    __ubuf__ uint8_t* scratch;
+    int32_t pe, qp, event;
+    CATLASS_DEVICE void operator()(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t bytes)
+    {
+        if constexpr (Rdma && Get)
+            aclshmemx_roce_qp_get_nbi<uint8_t>(dst, src, scratch, bytes, pe, qp, event);
+        else if constexpr (Rdma)
+            aclshmemx_roce_qp_put_nbi<uint8_t>(dst, src, scratch, bytes, pe, qp, event);
+        else if constexpr (Get)
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(dst, src, scratch, bytes, pe, qp, event);
+        else
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(dst, src, scratch, bytes, pe, qp, event);
+    }
+};
 
 template <typename T, bool Get, bool Rdma>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event)
 {
-    uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
-    uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
-    if (!rows || !columns)
-        return;
-    if (srcDesc.stride0 == columns && dstDesc.stride0 == columns) {
-        columns *= rows;
-        rows = 1;
-    }
-    int64_t srcOffset = srcDesc.coord0 * srcDesc.stride0 + srcDesc.coord1 * srcDesc.stride1;
-    int64_t dstOffset = dstDesc.coord0 * dstDesc.stride0 + dstDesc.coord1 * dstDesc.stride1;
-    auto source = basePtr(src) + srcOffset;
-    auto target = basePtr(dst) + dstOffset;
-    // XSCALE/HNS_1825 WQEs encode a 32-bit byte length; UDMA limits a request
-    // to 256 MiB. SHMEM's typed API takes elements, including for each chunk.
-    constexpr uint64_t maxBytes = Rdma ? UINT32_MAX : 256ULL * 1024 * 1024;
-    constexpr uint64_t maxElements = maxBytes / sizeof(T);
-    for (uint64_t row = 0; row < rows; ++row) {
-        auto from = source + row * srcDesc.stride0;
-        auto to = target + row * dstDesc.stride0;
-        for (uint64_t offset = 0; offset < columns;) {
-            uint64_t remaining = columns - offset;
-            uint32_t count = static_cast<uint32_t>(remaining < maxElements ? remaining : maxElements);
-            auto srcBytes = reinterpret_cast<__gm__ uint8_t*>(from + offset);
-            auto dstBytes = reinterpret_cast<__gm__ uint8_t*>(to + offset);
-            uint32_t bytes = count * sizeof(T);
-            if constexpr (Rdma && Get)
-                aclshmemx_roce_qp_get_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
-            else if constexpr (Rdma)
-                aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
-            else if constexpr (Get)
-                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
-            else
-                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
-            offset += count;
-        }
-    }
+    forEachTileSegment<T, Rdma ? UINT32_MAX : 256ULL * 1024 * 1024>(
+        src, dst, srcDesc, dstDesc, ImmediateSegment<Get, Rdma>{scratch, pe, qp_idx, event});
 }
 
 template <typename T, Catccos::detail::CopyDirect Direction, Catccos::detail::CopyTransport Transport>
@@ -196,6 +181,37 @@ REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
 #endif
 
 #undef REGISTER_NETWORK_COPY
+
+[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_batch_begin(
+    void* opaque, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t pe, int32_t qp, int32_t capacity, int32_t event)
+{
+    beginBatch(*reinterpret_cast<UDMABatchState*>(opaque),
+        reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), pe, qp, capacity, event);
+}
+
+#define REGISTER_BATCH_COPY(Name, Type, Get) \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name( \
+        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, void* state, \
+        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst)) \
+    { \
+        forEachTileSegment<Type, 256ULL * 1024 * 1024>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), \
+            BatchSegment<Get>{*reinterpret_cast<UDMABatchState*>(state)}); \
+    }
+REGISTER_BATCH_COPY(shmem_udma_batch_get, float, true)
+REGISTER_BATCH_COPY(shmem_udma_batch_put, float, false)
+REGISTER_BATCH_COPY(shmem_udma_batch_get_bfloat16_t, bfloat16_t, true)
+REGISTER_BATCH_COPY(shmem_udma_batch_put_bfloat16_t, bfloat16_t, false)
+#undef REGISTER_BATCH_COPY
+
+[aicore] __attribute__((always_inline)) void shmem_udma_batch_end_get(void* state)
+{
+    endBatch<true>(*reinterpret_cast<UDMABatchState*>(state));
+}
+[aicore] __attribute__((always_inline)) void shmem_udma_batch_end_put(void* state)
+{
+    endBatch<false>(*reinterpret_cast<UDMABatchState*>(state));
+}
+
 
 #define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \

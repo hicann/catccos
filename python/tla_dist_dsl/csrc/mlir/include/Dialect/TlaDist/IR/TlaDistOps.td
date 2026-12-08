@@ -60,6 +60,28 @@ def TlaDist_PutNbiOp : TlaDist_NbiOp<"put_nbi"> {
   let summary = "Write a local tile to the destination PE asynchronously";
 }
 
+// A lexical submission boundary; completion remains an explicit quiet.
+def TlaDist_RmaBatchOp : TlaDist_Op<"rma_batch", [SingleBlock]> {
+  let arguments = (ins I32:$pe, I32:$qp_idx, AnyType:$ub_tensor,
+      ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>:$event_id,
+      I32Attr:$max_wqes, StrAttr:$transport);
+  let regions = (region AnyRegion:$body);
+  let hasVerifier = 1;
+}
+
+def TlaDist_BatchEndOp : TlaDist_Op<"batch_end", [Terminator]> {
+  let hasVerifier = 1;
+}
+
+class TlaDist_BatchNbiOp<string name>
+    : TlaDist_Op<name, [MemoryEffects<[MemRead, MemWrite]>]> {
+  let arguments = (ins AnyType:$dst, AnyType:$src);
+  let hasVerifier = 1;
+}
+
+def TlaDist_BatchGetNbiOp : TlaDist_BatchNbiOp<"batch_get_nbi">;
+def TlaDist_BatchPutNbiOp : TlaDist_BatchNbiOp<"batch_put_nbi">;
+
 def TlaDist_QuietOp
     : TlaDist_Op<"quiet", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Wait for requests submitted to one PE";

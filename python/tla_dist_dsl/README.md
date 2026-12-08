@@ -110,6 +110,50 @@ most 256 MiB. Contiguous tiles are merged before splitting; padded tiles
 are split within each row without copying padding. The helper adds no quiet;
 the caller waits for all submitted chunks through `quiet`.
 
+### UDMA submission scopes
+
+Use `rma.batch(pe, params, *, max_wqes=4, loc=None)` to submit several
+independent GET or PUT tiles on one UDMA PE/QP:
+
+```python
+params = tla_dist.params.UDMARemoteCopyParams(
+    qp_idx=qp, ub_workspace=control, event_id=0
+)
+with tla.vector():
+    with tla_dist.rma.batch(peer, params, max_wqes=4) as batch:
+        for i in tla.range(count):
+            batch.put_nbi(tla.tile_view(dst, shape, tla.make_coord(i, 0)),
+                          tla.tile_view(src, shape, tla.make_coord(i, 0)))
+    tla_dist.direct.quiet(peer, params)
+```
+
+Entry captures PE, QP, workspace and event once. The scope uses one direction;
+`batch.get_nbi(dst, src)` selects GET instead. Each request requires matching
+BF16 or FP32 source/destination tensors; independent BF16 and FP32 requests
+can share one batch. GM row-major tensors with unit column stride support
+padding, runtime row stride, view offsets and the same 256 MiB segmentation
+as immediate RMA. Empty tiles add no request. Capacity counts physical WQEs,
+including each native submit's real last request. It must be a compile-time
+integer in `[1, 32757]`, with at least `64 * max_wqes` contiguous UB bytes and
+a 32-byte-aligned view start. Capacity 4 uses 256 bytes.
+
+Full batches submit immediately. Normal `with` exit submits any remainder and
+adds no completion wait. Use matching `direct.quiet` before reading GET
+destinations or reusing PUT sources. Submission can reuse its UB/event after
+returning. Multiple PE/QP scopes can submit before their separate quiet calls.
+One AIV serially owns each physical QP. This initial implementation requires
+Ascend950 direct UDMA, relay and Shared Jetty disabled, and explicit
+synchronization (`auto_sync` disabled); MIX uses its AIV portion. PE/QP release
+checks use actual initialized SHMEM device metadata before queue indexing.
+RDMA batching is not implemented.
+
+The handle is confined to its lexical scope. Nested batches, mixed directions,
+other communication inside the scope, handle escapes, and exits crossing its
+boundary are rejected. Original-source validation covers compile and reachable
+JIT helpers; source must be inspectable. Existing `rma.put_nbi/get_nbi` retain
+immediate submission. Native compilation, device completion/credit behavior
+and throughput must be verified for the selected target SDK and SHMEM build.
+
 | Route / submission | UB scratch | Reserved directions for `event_id` |
 | --- | --- | --- |
 | MTE GM→GM | Matching dtype; rows padded to 32 B | MTE2→MTE3 |

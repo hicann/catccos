@@ -1,0 +1,37 @@
+// RUN: split-file %s %t
+// RUN: %tla_dist_compile %t/batch.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
+// RUN: sed 's/ptr<f32/ptr<bf16/g' %t/batch.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
+// RUN: sed 's/max_wqes = 4/max_wqes = 0/g' %t/batch.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY
+// RUN: sed 's/size_bytes = 512/size_bytes = 64/g' %t/batch.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=SCRATCH
+// RUN: sed 's/"tla_dist.batch_end"()/"tla_dist.batch_get_nbi"(%dst, %src) : (!gm, !gm) -> ()\n        "tla_dist.batch_end"()/g' %t/batch.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=DIRECTION
+// CHECK: llvm.alloca
+// CHECK: call @shmem_udma_batch_begin(
+// CHECK: call @shmem_udma_batch_put(
+// CHECK: call @shmem_udma_batch_end_put(
+// CHECK: call @shmem_udma_quiet(
+// BF16: call @shmem_udma_batch_put_bfloat16_t(
+// CAPACITY: max_wqes must be in [1, 32757]
+// SCRATCH: UB scratch exceeds remaining allocation capacity
+// DIRECTION: an RMA batch must use one direction
+
+//--- batch.mlir
+!gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
+!ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
+module {
+  tla.func @batch(%dst: !gm, %src: !gm, %pe: i32, %qp: i32) {
+    "tla.vector"() ({
+      %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
+      %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
+      "tla_dist.rma_batch"(%pe, %qp, %ub) ({
+        "tla_dist.batch_put_nbi"(%dst, %src) : (!gm, !gm) -> ()
+        "tla_dist.batch_end"() : () -> ()
+      }) {max_wqes = 4 : i32, event_id = 0 : i32, transport = "udma"} : (i32, i32, !ub) -> ()
+      tla_dist.quiet %pe, %qp {transport = "udma"} : i32, i32
+    }) : () -> ()
+    tla.return
+  }
+}
+
+// Adding a scalar pipe barrier is illegal even though it is not tla_dist.
+// RUN: sed 's/"tla_dist.batch_end"()/"tla.pipe_barrier"() {pipe = #tla.pipe<all>} : () -> ()\n        "tla_dist.batch_end"()/g' %t/batch.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=SYNC
+// SYNC: synchronization is not supported inside RMA batch

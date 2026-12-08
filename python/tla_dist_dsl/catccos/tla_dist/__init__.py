@@ -13,7 +13,10 @@ from ._version import __version__
 from .compiler import compile
 
 _DEVICE_EXPORTS = {
-    name: getattr(module, name) for module in (amo, collective, direct, mem, rma) for name in module.__all__
+    name: getattr(module, name)
+    for module in (amo, collective, direct, mem, rma)
+    for name in module.__all__
+    if not (module is rma and name == "batch")
 }
 globals().update(_DEVICE_EXPORTS)
 

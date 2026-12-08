@@ -10,6 +10,10 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import ContextManager
+
 from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
@@ -33,7 +37,9 @@ from .params import (
     UDMARemoteCopyParams,
 )
 
-__all__ = ["get_nbi", "put_nbi"]
+__all__ = ["batch", "get_nbi", "put_nbi"]
+
+_active_batch: ContextVar[RmaBatch | None] = ContextVar("tla_dist_rma_batch", default=None)
 
 
 def _build_nbi(
@@ -43,8 +49,12 @@ def _build_nbi(
     params: RemoteCopyParams,
     mode: str,
     loc: mlir_ir.Location | None,
+    *,
+    _batch_copy: bool = False,
 ) -> None:
     operation_name = f"tla_dist.{mode}_nbi"
+    if _active_batch.get() is not None and not _batch_copy:
+        raise TlaLoweringError("use batch.put_nbi/get_nbi inside an RMA batch")
     if isinstance(params, MTERemoteCopyParams):
         transport = "mte"
         qp_idx = 0
@@ -107,6 +117,12 @@ def _build_nbi(
     if params.atomic_mode == AtomicMode.ADD and route[1] != "gm":
         raise TlaLoweringError(f"{operation_name}: atomic ADD requires a GM destination")
 
+    if _batch_copy:
+        mlir_ir.Operation.create(
+            f"tla_dist.batch_{mode}_nbi", operands=[dst_value, src_value], loc=loc
+        )
+        return
+
     operands = [
         dst_value,
         src_value,
@@ -164,3 +180,116 @@ def put_nbi(
 ) -> None:
     """Write local src to dst on the target PE using the transport and workspace specified by params."""
     _build_nbi(dst, src, pe, params, "put", loc)
+
+
+class RmaBatch:
+    """Build-time handle for one lexical RMA submission scope."""
+
+    def __init__(self, pe, params, max_wqes, loc):
+        self._pe, self._params, self._max_wqes, self._loc = pe, params, max_wqes, loc
+        self._live = False
+        self._used = False
+        self._direction = None
+
+    def __enter__(self):
+        from ._batch_scope import validate_caller_scope
+
+        if self._used or _active_batch.get() is not None:
+            raise TlaLoweringError(
+                "nested or reused RMA batch scopes are not supported"
+            )
+        validate_caller_scope(TlaLoweringError)
+        # Snapshot the caller-owned mutable dataclass exactly once at entry.
+        self._params = replace(self._params)
+        if self._params.atomic_mode != AtomicMode.NONE:
+            raise TlaLoweringError("rma.batch does not support atomic operations")
+        _core._require_frontend_state("tla_dist.rma_batch")
+        _runtime._require_enclosing_region("tla_dist.rma_batch", "vector")
+        operands = [
+            _as_integer_value(self._pe, 32, loc=self._loc),
+            _as_integer_value(self._params.qp_idx, 32, loc=self._loc),
+        ]
+        operands.extend(
+            _build_scratch_operands(
+                "tla_dist.rma_batch",
+                True,
+                self._params.ub_workspace,
+                self._params.event_id,
+            )
+        )
+        i32 = mlir_ir.IntegerType.get_signless(32)
+        self._op = mlir_ir.Operation.create(
+            "tla_dist.rma_batch",
+            operands=operands,
+            attributes={
+                "transport": mlir_ir.StringAttr.get("udma"),
+                "max_wqes": mlir_ir.IntegerAttr.get(i32, self._max_wqes),
+                "event_id": _event_id_attr("tla_dist.rma_batch", self._params.event_id),
+            },
+            regions=1,
+            loc=self._loc,
+        )
+        block = self._op.regions[0].blocks.append()
+        self._ip = mlir_ir.InsertionPoint(block)
+        self._ip.__enter__()
+        self._token = _active_batch.set(self)
+        self._live = self._used = True
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is None:
+                mlir_ir.Operation.create("tla_dist.batch_end", loc=self._loc)
+        finally:
+            self._live = False
+            _active_batch.reset(self._token)
+            self._ip.__exit__(exc_type, exc, traceback)
+        return False
+
+    def _copy(self, dst, src, mode, loc):
+        if not self._live or _active_batch.get() is not self:
+            raise TlaLoweringError("RMA batch handle cannot escape its scope")
+        if self._direction is not None and self._direction != mode:
+            raise TlaLoweringError("an RMA batch must use one direction")
+        self._direction = mode
+        _build_nbi(dst, src, self._pe, self._params, mode, loc, _batch_copy=True)
+
+    @dsl_user_op
+    def put_nbi(
+        self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None
+    ) -> None:
+        """Enqueue one local-to-remote tile in this batch."""
+        self._copy(dst, src, "put", loc)
+
+    @dsl_user_op
+    def get_nbi(
+        self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None
+    ) -> None:
+        """Enqueue one remote-to-local tile in this batch."""
+        self._copy(dst, src, "get", loc)
+
+
+def batch(
+    pe: IndexLike,
+    params: UDMARemoteCopyParams,
+    *,
+    max_wqes: int = 4,
+    loc: mlir_ir.Location | None = None,
+) -> ContextManager[RmaBatch]:
+    """Batch one PE/QP's GET or PUT requests; exit submits, quiet completes.
+
+    Each physical batch holds at most max_wqes WQEs, using 64 bytes of UB per
+    WQE. Different requests may have different supported dtypes. Keep PUT
+    sources stable and do not read GET destinations until matching quiet.
+    """
+    if not isinstance(params, UDMARemoteCopyParams):
+        raise TlaLoweringError("rma.batch requires UDMARemoteCopyParams")
+    if params.atomic_mode != AtomicMode.NONE:
+        raise TlaLoweringError("rma.batch does not support atomic operations")
+    if (
+        isinstance(max_wqes, bool)
+        or not isinstance(max_wqes, int)
+        or not 1 <= max_wqes <= 32757
+    ):
+        raise TlaLoweringError("max_wqes must be a compile-time integer in [1, 32757]")
+    return RmaBatch(pe, params, max_wqes, loc)
