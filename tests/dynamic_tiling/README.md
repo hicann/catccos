@@ -5,7 +5,7 @@
 
 ## 2. 流程简介
 
-![dynamic_tiling](../../docs/images/dynamic_tiling.png)
+![dynamic_tiling](../../docs/zh/images/dynamic_tiling.drawio.svg)
 
 # 使用方式
 

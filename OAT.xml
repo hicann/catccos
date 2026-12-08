@@ -24,8 +24,8 @@
                 <filteritem type="filepath" name="requirements\.txt$" desc="Python dependency manifest"/>
             </filefilter>
             <filefilter name="binaryFileTypePolicyFilter" desc="Documentation images">
-                <filteritem type="filepath" name="docs/images/.*\.png$" desc="Documentation diagrams"/>
-                <filteritem type="filepath" name="docs/comm_swizzle/.*\.gif$" desc="Swizzle documentation animations"/>
+                <filteritem type="filepath" name="docs/zh/images/.*\.png$" desc="Documentation diagrams"/>
+                <filteritem type="filepath" name="docs/zh/comm_swizzle/.*\.gif$" desc="Swizzle documentation animations"/>
             </filefilter>
         </filefilterlist>
         <licensematcherlist>

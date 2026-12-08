@@ -10,9 +10,9 @@ CATCCOS(**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S
 
 ## 🧩 模板分层设计
 
-![api_level](docs/images/api_level.png)
+![api_level](docs/zh/images/api_level.drawio.svg)
 
-分层详细介绍和各层级 API，见 [文档索引](docs/README.md)；API 分层说明见 [api/api.md](docs/api/api.md)；当前支持算子见 [operators.md](docs/operators.md)。
+分层详细介绍和各层级 API，见 [文档索引](docs/README.md)；API 分层说明见 [api/api.md](docs/zh/api/api.md))；当前支持算子见 [operators.md](docs/zh/operators.md))。
 
 ## 📁 目录结构说明
 
@@ -33,7 +33,7 @@ catccos
 - 硬件平台:
   - **CPU**: `aarch64`/`x86_64`
   - **NPU**: Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品
-  - 各算子的具体硬件支持范围以[算子总览](docs/operators.md)中的“硬件平台”列为准。
+  - 各算子的具体硬件支持范围以[算子总览](docs/zh/operators.md))中的“硬件平台”列为准。
 
   安装 CANN 时，请参考 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=794&ids=d803%2Ch0501%2Ch0601%2Ch0703&currentTab=1)，按版本、产品系列、CPU 架构和操作系统下载对应软件包，并执行页面提供的安装命令。不确定产品系列时，点击页面中的“我不知道硬件信息”按提示确认。
 
@@ -117,4 +117,4 @@ PASS
 ```
 
 ## 🛠 代码检查说明
-代码检查请参考[pre-commit-guide.md](./docs/pre-commit-guide.md)文档。
+代码检查请参考[pre-commit-guide.md](./docs/zh/pre-commit-guide.md)文档。
