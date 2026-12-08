@@ -10,6 +10,7 @@
 #include "Dialect/TlaDist/IR/TlaDistDialect.h"
 #include "Dialect/TlaDist/IR/TlaDistOps.h"
 #include "Passes/TlaDistPasses.h"
+#include "host_device/shmem_common_types.h"
 
 #include "Passes/TlaTensorDescriptor.h"
 #include "Passes/TlaTensorToMemref.h"
@@ -24,6 +25,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -33,6 +35,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <optional>
 
 using namespace mlir;
@@ -132,7 +135,7 @@ public:
     {
         bool changed = false;
         // Local and remote copies both store dst/src in operands 0/1. Leave
-        // copy parameters and remote peer operands untouched.
+        // copy parameters and remote PE operands untouched.
         for (unsigned index = 0; index < 2; ++index) {
             auto tensor = normalizeLinearGmCopyOperand(operation->getOperand(index), rewriter);
             if (failed(tensor))
@@ -187,11 +190,11 @@ FailureOr<Value> buildControlBuffer(
         address =
             rewriter.create<arith::AddIOp>(loc, address, rewriter.create<arith::ConstantIntOp>(loc, offsetBytes, 64));
     auto space = cast<MemRefType>(desc.bridgedBaseMemrefType).getMemorySpace();
-    auto type = MemRefType::get({bytes}, rewriter.getI8Type(), AffineMap(), space);
-    Value buffer = rewriter.create<hivm::PointerCastOp>(loc, type, address).getResult();
+    auto bufferType = MemRefType::get({bytes}, rewriter.getI8Type(), AffineMap(), space);
+    Value buffer = rewriter.create<hivm::PointerCastOp>(loc, bufferType, address).getResult();
     // Match the descriptor ABI of the device helper. A fully static memref
     // would let HIVMC select its bare-pointer calling convention for quiet.
-    return ::tla::castMemrefToType(rewriter, loc, buffer, ::tla::getDynamicStridedMemrefType(type));
+    return ::tla::castMemrefToType(rewriter, loc, buffer, ::tla::getDynamicStridedMemrefType(bufferType));
 }
 
 bool usesAutoSync(Operation* op)
@@ -202,17 +205,19 @@ bool usesAutoSync(Operation* op)
     return false;
 }
 
-class LowerRemoteCopyPattern final : public OpRewritePattern<RemoteCopyOp> {
+template <typename NbiOp>
+class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
 public:
-    LowerRemoteCopyPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache)
-        : OpRewritePattern<RemoteCopyOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache)
+    LowerNbiPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache)
+        : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache)
     {}
 
-    LogicalResult matchAndRewrite(RemoteCopyOp operation, PatternRewriter& rewriter) const override
+    LogicalResult matchAndRewrite(NbiOp operation, PatternRewriter& rewriter) const override
     {
         if (!isInsideVectorRegion(operation.getOperation()))
             return operation->emitOpError("must be nested inside a tla.vector region"), failure();
-        StringRef mode = operation.getMode();
+        constexpr bool isGet = std::is_same_v<NbiOp, GetNbiOp>;
+        StringRef direction = isGet ? "get" : "put";
         StringRef transport = operation.getTransport();
 #if !TLA_DIST_ENABLE_RDMA
         if (transport == "rdma")
@@ -220,21 +225,13 @@ public:
                                          "enable RDMA in SHMEM and rebuild CATCCOS DSL against that SHMEM build"),
                    failure();
 #endif
-        if (mode != "get" && mode != "put")
-            return operation->emitOpError("mode must be 'put' or 'get'"), failure();
         if (transport != "mte" && transport != "rdma" && transport != "udma" && transport != "sdma")
             return operation->emitOpError("transport must be 'mte', 'rdma', 'udma', or 'sdma'"), failure();
-        auto wqeAttr = operation->getAttrOfType<StringAttr>("wqe_pipe");
-        StringRef wqePipe = wqeAttr ? wqeAttr.getValue() : StringRef("mte3");
-        if (wqeAttr && transport != "udma")
-            return operation->emitOpError("wqe_pipe is only supported for UDMA"), failure();
-        if (transport == "udma" && wqePipe != "mte3" && wqePipe != "s")
-            return operation->emitOpError("wqe_pipe must be 'mte3' or 's'"), failure();
         if (operation->hasAttr("copy_event_id"))
             return operation->emitOpError("copy_event_id was removed; use event_id"), failure();
         Value dstTile = operation.getDst();
         Value srcTile = operation.getSrc();
-        Value peer = operation.getPeer();
+        Value pe = operation.getPe();
 
         auto dstDescOp = dstTile.getDefiningOp<::tla::TensorDescOp>();
         auto srcDescOp = srcTile.getDefiningOp<::tla::TensorDescOp>();
@@ -254,10 +251,10 @@ public:
             return operation->emitOpError("requires GM -> GM, GM -> UB, or UB -> GM"), failure();
         if (!gmToGm && transport != "mte")
             return operation->emitOpError("GM <-> UB is only supported for MTE"), failure();
-        if (gmToUb && mode != "get")
-            return operation->emitOpError("GM -> UB requires mode='get'"), failure();
-        if (ubToGm && mode != "put")
-            return operation->emitOpError("UB -> GM requires mode='put'"), failure();
+        if (gmToUb && !isGet)
+            return operation->emitOpError("GM -> UB requires get_nbi"), failure();
+        if (ubToGm && isGet)
+            return operation->emitOpError("UB -> GM requires put_nbi"), failure();
         if (srcDesc.layoutTag != ::LayoutTag::RowMajor || dstDesc.layoutTag != ::LayoutTag::RowMajor)
             return operation->emitOpError("requires row-major src and dst"), failure();
         auto hasUnitColumnStride = [](const ::tla::TensorDescriptor& desc) {
@@ -288,11 +285,10 @@ public:
         if (enableAtomicAdd && (transport != "mte" || dstDesc.addrspace != "gm"))
             return operation->emitOpError("atomic ADD requires MTE and a GM destination"), failure();
 
-        bool needsScratch = gmToGm && !(transport == "udma" && wqePipe == "s");
         Value ubTile = operation.getUbTensor();
         IntegerAttr eventId = operation.getEventIdAttr();
         std::optional<::tla::TensorDescriptor> ubDesc;
-        if (needsScratch) {
+        if (gmToGm) {
             if (!ubTile || !eventId)
                 return operation->emitOpError("requires both a UB scratch tensor and event_id"), failure();
             auto ubDescOp = ubTile.getDefiningOp<::tla::TensorDescOp>();
@@ -319,13 +315,12 @@ public:
                             srcDesc.elementType.isF32()  ? "float" :
                             integerType.isUnsigned()     ? "uint32_t" :
                                                            "int32_t";
-        std::string calleeName = "shmem_remote_" + mode.str() + "_" + route + "_" + dtype;
+        std::string calleeName = "shmem_remote_" + direction.str() + "_" + route + "_" + dtype;
         if (compact)
             calleeName += "_compact";
 
         if (transport != "mte") {
-            calleeName =
-                "shmem_" + transport.str() + "_" + (transport == "udma" ? wqePipe.str() + "_" : "") + mode.str();
+            calleeName = "shmem_" + transport.str() + "_" + direction.str();
             if (srcDesc.elementType.isBF16())
                 calleeName += "_" + dtype;
         }
@@ -364,27 +359,27 @@ public:
             auto ubPayload = buildDescriptorPayload(rewriter, operation->getLoc(), *ubDesc);
             operands.append(ubPayload.begin(), ubPayload.end());
         }
-        operands.push_back(peer);
+        operands.push_back(pe);
         if (transport == "rdma" || transport == "udma")
             operands.push_back(operation.getQpIdx());
-        if (needsScratch)
+        if (gmToGm)
             operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), eventId.getInt(), 32));
         SmallVector<Type, 40> operandTypes;
         for (Value value : operands)
             operandTypes.push_back(value.getType());
         func::FuncOp callee =
-            getOrCreateAivRuntimeCall(operation->getParentOfType<ModuleOp>(), calleeName, operandTypes);
+            getOrCreateAivRuntimeCall(operation->template getParentOfType<ModuleOp>(), calleeName, operandTypes);
 
         // MTE GET/PUT accumulates at the local/remote destination respectively.
-        Type dstType = cast<MemRefType>((*dstMemref).getType()).getElementType();
+        Type dstElementType = cast<MemRefType>((*dstMemref).getType()).getElementType();
         if (enableAtomicAdd) {
             auto modeAttr = hivm::AtomicKindAttr::get(rewriter.getContext(), hivm::AtomicKind::ADD);
-            rewriter.create<hivm::SetAtomicOp>(operation->getLoc(), modeAttr, TypeAttr::get(dstType));
+            rewriter.create<hivm::SetAtomicOp>(operation->getLoc(), modeAttr, TypeAttr::get(dstElementType));
         }
         rewriter.create<func::CallOp>(operation->getLoc(), callee, operands);
         if (enableAtomicAdd) {
             auto modeAttr = hivm::AtomicKindAttr::get(rewriter.getContext(), hivm::AtomicKind::NONE);
-            rewriter.create<hivm::SetAtomicOp>(operation->getLoc(), modeAttr, TypeAttr::get(dstType));
+            rewriter.create<hivm::SetAtomicOp>(operation->getLoc(), modeAttr, TypeAttr::get(dstElementType));
         }
         rewriter.eraseOp(operation);
         return success();
@@ -394,11 +389,60 @@ private:
     DenseMap<Value, Value>& baseMemrefCache;
 };
 
-class LowerShmemPtrPass final : public PassWrapper<LowerShmemPtrPass, OperationPass<ModuleOp>> {
+class LowerShmemPtrPattern final : public OpRewritePattern<ShmemPtrOp> {
 public:
-    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerShmemPtrPass)
+    using OpRewritePattern::OpRewritePattern;
 
-    StringRef getArgument() const override { return "tla_dist-lower-shmem-ptr"; }
+    LogicalResult matchAndRewrite(ShmemPtrOp op, PatternRewriter& rewriter) const override
+    {
+        Location loc = op.getLoc();
+        Type addressType = rewriter.getI64Type();
+        Value address = rewriter.create<::tla::PtrToIntOp>(loc, addressType, op.getPtr()).getResult();
+        ModuleOp module = op->getParentOfType<ModuleOp>();
+        auto callee =
+            getOrCreateAivRuntimeCall(module, "shmem_ptr_addr", {addressType, rewriter.getI32Type()}, {addressType});
+        Value remote = rewriter.create<func::CallOp>(loc, callee, ValueRange{address, op.getPe()}).getResult(0);
+        rewriter.replaceOpWithNewOp<::tla::IntToPtrOp>(op, op.getRemote().getType(), remote);
+        return success();
+    }
+};
+
+template <typename Op>
+class LowerSignalOrWaitPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rewriter) const override
+    {
+        auto ptr = op.getAddr();
+        std::string name = "tla_dist_" + op->getName().stripDialect().str();
+        if constexpr (std::is_same_v<Op, WaitOp> || std::is_same_v<Op, WaitUntilOp>) {
+            Type pointeeType = ptr.getType().getPointee();
+            if (pointeeType.isF32()) {
+                name += "_float";
+            } else {
+                auto integerType = cast<IntegerType>(pointeeType);
+                name += (integerType.isUnsigned() ? "_uint" : "_int") + std::to_string(integerType.getWidth());
+            }
+        }
+
+        SmallVector<Value> args(op->getOperands());
+        args.front() = rewriter.create<::tla::PtrToIntOp>(op.getLoc(), rewriter.getI64Type(), ptr).getResult();
+        SmallVector<Type> operandTypes(ValueRange(args).getTypes());
+        SmallVector<Type> resultTypes(op->getResultTypes());
+        ModuleOp module = op->template getParentOfType<ModuleOp>();
+        auto callee = getOrCreateAivRuntimeCall(module, name, operandTypes, resultTypes);
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, args);
+        return success();
+    }
+};
+
+class LowerShmemPtrAndSignalOrWaitPass final
+    : public PassWrapper<LowerShmemPtrAndSignalOrWaitPass, OperationPass<ModuleOp>> {
+public:
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerShmemPtrAndSignalOrWaitPass)
+
+    StringRef getArgument() const override { return "tla_dist-lower-shmem-ptr-and-signal-or-wait"; }
 
     void getDependentDialects(DialectRegistry& registry) const override
     {
@@ -407,22 +451,16 @@ public:
 
     void runOnOperation() override
     {
-        ModuleOp module = getOperation();
-        SmallVector<ShmemPtrOp> translations;
-        module.walk([&](ShmemPtrOp op) { translations.push_back(op); });
-        if (translations.empty())
-            return;
-
-        IRRewriter rewriter(&getContext());
-        Type i64 = rewriter.getI64Type();
-        auto callee = getOrCreateAivRuntimeCall(module, "shmem_ptr_addr", {i64, rewriter.getI32Type()}, {i64});
-        for (ShmemPtrOp op : translations) {
-            rewriter.setInsertionPoint(op);
-            Location loc = op.getLoc();
-            Value address = rewriter.create<::tla::PtrToIntOp>(loc, i64, op.getPtr()).getResult();
-            Value remote = rewriter.create<func::CallOp>(loc, callee, ValueRange{address, op.getPeer()}).getResult(0);
-            rewriter.replaceOpWithNewOp<::tla::IntToPtrOp>(op, op.getRemote().getType(), remote);
-        }
+        ConversionTarget target(getContext());
+        target.addIllegalOp<ShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
+        target.addLegalOp<::tla::PtrToIntOp, ::tla::IntToPtrOp, func::CallOp>();
+        RewritePatternSet patterns(&getContext());
+        patterns.add<LowerShmemPtrPattern>(&getContext());
+        patterns.add<
+            LowerSignalOrWaitPattern<SignalOp>, LowerSignalOrWaitPattern<SignalWaitOp>,
+            LowerSignalOrWaitPattern<WaitOp>, LowerSignalOrWaitPattern<WaitUntilOp>>(&getContext());
+        if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
+            signalPassFailure();
     }
 };
 
@@ -440,7 +478,7 @@ public:
                                   "enable RDMA in SHMEM and rebuild CATCCOS DSL against that SHMEM build"),
                    failure();
 #endif
-        SmallVector<Value> args{op.getPeer(), op.getQpIdx()};
+        SmallVector<Value> args{op.getPe(), op.getQpIdx()};
         if (transport == "rdma") {
             if (!op.getUbTensor() || !op.getEventIdAttr())
                 return op.emitOpError("requires both a UB scratch tensor and event_id"), failure();
@@ -458,29 +496,46 @@ public:
         } else if (transport != "udma" || op.getUbTensor() || op.getEventIdAttr()) {
             return op.emitOpError("expected rdma with both ub_tensor and event_id, or udma without either"), failure();
         }
-        SmallVector<Type> types;
+        SmallVector<Type> operandTypes;
         for (Value arg : args)
-            types.push_back(arg.getType());
-        auto callee =
-            getOrCreateAivRuntimeCall(op->getParentOfType<ModuleOp>(), "shmem_" + transport.str() + "_quiet", types);
+            operandTypes.push_back(arg.getType());
+        auto callee = getOrCreateAivRuntimeCall(
+            op->getParentOfType<ModuleOp>(), "shmem_" + transport.str() + "_quiet", operandTypes);
         rewriter.create<func::CallOp>(op.getLoc(), callee, args);
         rewriter.eraseOp(op);
         return success();
     }
 };
 
-class LowerBarrierAllPattern final : public OpRewritePattern<BarrierAllOp> {
+template <typename Op>
+class LowerCollectivePattern final : public OpRewritePattern<Op> {
 public:
-    explicit LowerBarrierAllPattern(MLIRContext* context) : OpRewritePattern<BarrierAllOp>(context, /*benefit=*/3) {}
+    using OpRewritePattern<Op>::OpRewritePattern;
 
-    LogicalResult matchAndRewrite(BarrierAllOp operation, PatternRewriter& rewriter) const override
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rewriter) const override
     {
-        if (!isInsideVectorRegion(operation.getOperation()))
-            return operation->emitOpError("must be nested inside a tla.vector region"), failure();
-        func::FuncOp callee =
-            getOrCreateAivRuntimeCall(operation->getParentOfType<ModuleOp>(), "shmem_barrier_all_vec", {});
-        rewriter.create<func::CallOp>(operation->getLoc(), callee, ValueRange{});
-        rewriter.eraseOp(operation);
+        if (!isInsideVectorRegion(op) || op->template getParentOfType<::tla::VecFuncOp>())
+            return op.emitOpError("must be nested inside a tla.vector region (scalar body)"), failure();
+        StringRef transport = op.getTransport();
+        bool isSync = isa<SyncOp, SyncAllOp>(op.getOperation());
+        if (transport != "auto" && transport != "rdma" && !(transport == "mte" && isSync))
+            return op.emitOpError("unsupported collective transport: ") << transport, failure();
+        if constexpr (std::is_same_v<Op, SyncOp> || std::is_same_v<Op, BarrierOp>) {
+            llvm::APInt team;
+            if (transport == "rdma" && matchPattern(op.getTeam(), m_ConstantInt(&team)) &&
+                (team.getSExtValue() < ACLSHMEM_TEAM_INVALID || team.getSExtValue() >= ACLSHMEM_MAX_TEAMS))
+                return op.emitOpError("invalid RDMA team handle ")
+                       << team.getSExtValue() << "; expected ACLSHMEM_TEAM_INVALID (-1) or a handle in [0, "
+                       << ACLSHMEM_MAX_TEAMS << ")";
+        }
+#if !TLA_DIST_ENABLE_RDMA
+        if (transport == "rdma")
+            return op.emitOpError("RDMA is not enabled in this build"), failure();
+#endif
+        std::string name = "tla_dist_" + transport.str() + "_" + op->getName().stripDialect().str();
+        SmallVector<Type> operandTypes(op->getOperandTypes());
+        auto callee = getOrCreateAivRuntimeCall(op->template getParentOfType<ModuleOp>(), name, operandTypes);
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, op->getOperands());
         return success();
     }
 };
@@ -494,10 +549,9 @@ public:
     void runOnOperation() override
     {
         WalkResult result = getOperation().walk([&](Operation* operation) {
-            StringRef name = operation->getName().getStringRef();
             auto transport = operation->getAttrOfType<StringAttr>("transport");
-            bool needsExplicitSync = name == "tla_dist.quiet" ||
-                                     (name == "tla_dist.remote_copy" && transport && transport.getValue() != "mte");
+            bool needsExplicitSync = isa<QuietOp>(operation) ||
+                                     (isa<GetNbiOp, PutNbiOp>(operation) && transport && transport.getValue() != "mte");
             if (needsExplicitSync && usesAutoSync(operation)) {
                 operation->emitOpError("RDMA/UDMA requires explicit synchronization");
                 return WalkResult::interrupt();
@@ -525,14 +579,13 @@ public:
         std::set<std::tuple<::Pipe, ::Pipe, int64_t>> reserved;
         unsigned nextName = 0;
         getOperation().walk([&](Operation* op) {
-            auto copy = dyn_cast<RemoteCopyOp>(op);
-            auto quiet = dyn_cast<QuietOp>(op);
-            if (!copy && !quiet)
+            bool copy = isa<GetNbiOp, PutNbiOp>(op);
+            if (!copy && !isa<QuietOp>(op))
                 return;
-            IntegerAttr eventId = copy ? copy.getEventIdAttr() : quiet.getEventIdAttr();
+            IntegerAttr eventId = op->getAttrOfType<IntegerAttr>("event_id");
             if (!eventId)
                 return;
-            StringRef transport = copy ? copy.getTransport() : quiet.getTransport();
+            StringRef transport = op->getAttrOfType<StringAttr>("transport").getValue();
             auto reserve = [&](::Pipe src, ::Pipe dst) {
                 if (!reserved.emplace(src, dst, eventId.getInt()).second)
                     return;
@@ -554,11 +607,8 @@ public:
                 reserve(::Pipe::mte2, ::Pipe::scalar);
 #endif
             } else if (copy && transport == "udma") {
-                auto pipe = copy->getAttrOfType<StringAttr>("wqe_pipe");
-                if (!pipe || pipe.getValue() == "mte3") {
-                    reserve(::Pipe::scalar, ::Pipe::mte3);
-                    reserve(::Pipe::mte3, ::Pipe::scalar);
-                }
+                reserve(::Pipe::scalar, ::Pipe::mte3);
+                reserve(::Pipe::mte3, ::Pipe::scalar);
             }
             // CATLASS reserves explicit ids before allocating automatic flags,
             // then erases this unused declaration without emitting set/wait.
@@ -588,8 +638,9 @@ public:
     {
         ModuleOp module = getOperation();
         RewritePatternSet basePatterns(&getContext());
-        basePatterns.add<NormalizeLinearGmCopyPattern<::tla::CopyOp>, NormalizeLinearGmCopyPattern<RemoteCopyOp>>(
-            &getContext());
+        basePatterns.add<
+            NormalizeLinearGmCopyPattern<::tla::CopyOp>, NormalizeLinearGmCopyPattern<GetNbiOp>,
+            NormalizeLinearGmCopyPattern<PutNbiOp>>(&getContext());
         if (failed(applyPatternsGreedily(module, std::move(basePatterns)))) {
             signalPassFailure();
             return;
@@ -597,8 +648,10 @@ public:
 
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
-        patterns.add<LowerRemoteCopyPattern>(&getContext(), baseMemrefCache);
-        patterns.add<LowerQuietPattern, LowerBarrierAllPattern>(&getContext());
+        patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
+        patterns.add<
+            LowerQuietPattern, LowerCollectivePattern<SyncOp>, LowerCollectivePattern<SyncAllOp>,
+            LowerCollectivePattern<BarrierOp>, LowerCollectivePattern<BarrierAllOp>>(&getContext());
         if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
             signalPassFailure();
             return;
@@ -619,7 +672,10 @@ public:
 
 std::unique_ptr<Pass> createValidateCommAutoSyncPass() { return std::make_unique<ValidateCommAutoSyncPass>(); }
 
-std::unique_ptr<Pass> createLowerShmemPtrPass() { return std::make_unique<LowerShmemPtrPass>(); }
+std::unique_ptr<Pass> createLowerShmemPtrAndSignalOrWaitPass()
+{
+    return std::make_unique<LowerShmemPtrAndSignalOrWaitPass>();
+}
 
 std::unique_ptr<Pass> createPrepareCommFlagsPass() { return std::make_unique<PrepareCommFlagsPass>(); }
 
@@ -628,7 +684,7 @@ std::unique_ptr<Pass> createLowerCommPass() { return std::make_unique<LowerCommP
 void registerTlaDistPasses()
 {
     PassRegistration<ValidateCommAutoSyncPass>();
-    PassRegistration<LowerShmemPtrPass>();
+    PassRegistration<LowerShmemPtrAndSignalOrWaitPass>();
     PassRegistration<PrepareCommFlagsPass>();
     PassRegistration<LowerCommPass>();
 }

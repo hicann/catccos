@@ -121,8 +121,8 @@ def test_complete_reference_and_source_slot_returns(max_output, pattern):
         rows = sum(item["expert_rows"])
         assert rows <= max_output
         for row in range(rows):
-            peer, token, slot = item["metadata"][row, :3].tolist()
-            received = result[peer]["expanded"][token * 2 + slot]
+            pe, token, slot = item["metadata"][row, :3].tolist()
+            received = result[pe]["expanded"][token * 2 + slot]
             sent = item["gmm2_output"][row]
             # Combine copies the BF16 bits, including any NaN payload.
             assert torch.equal(received.view(torch.int16), sent.view(torch.int16))
@@ -172,8 +172,8 @@ def test_frontend_contains_all_stages_in_one_mix_kernel(tokens):
         "combine_meta_loaded",
         "unpermute_weights_loaded",
         "tla.mmad_mx",
-        'mode = "get"',
-        'mode = "put"',
+        '"tla_dist.get_nbi"',
+        '"tla_dist.put_nbi"',
     ):
         assert stage in ir
 

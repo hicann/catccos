@@ -9,17 +9,16 @@
 // RUN: split-file %s %t
 // RUN: sed 's/transport = "mte"/transport = "sdma"/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=SDMA
 // RUN: not %tla_dist_compile %t/missing.mlir -o - 2>&1 | %filecheck %s --check-prefix=MISSING
-// RUN: sed 's/transport = "mte"/transport = "mte", wqe_pipe = "s"/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=WQE
+// RUN: sed 's/transport = "mte"/transport = "udma"/' %t/missing.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=MISSING
 // SDMA: sdma device lowering is not implemented
 // MISSING: requires both a UB scratch tensor and event_id
-// WQE: wqe_pipe is only supported for UDMA
 
 //--- missing.mlir
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 module {
-  tla.func @missing_scratch(%dst: !gm, %src: !gm, %peer: i32) {
+  tla.func @missing_scratch(%dst: !gm, %src: !gm, %pe: i32) {
     "tla.vector"() ({
-      tla_dist.remote_copy %dst, %src, %peer, %peer {mode = "get", transport = "mte"} : !gm, !gm, i32, i32
+      tla_dist.get_nbi %dst, %src, %pe, %pe {transport = "mte"} : !gm, !gm, i32, i32
     }) : () -> ()
     tla.return
   }

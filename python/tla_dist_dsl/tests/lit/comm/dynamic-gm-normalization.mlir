@@ -16,7 +16,7 @@
 !tile1 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 256>>
 
 module {
-  tla.func @dynamic_comm(%dst_base: memref<?x?x?x?xf32, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<gm>>, %src_base: memref<?x?x?x?xf32, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<gm>>, %peer: i32, %runtime_stride: index) {
+  tla.func @dynamic_comm(%dst_base: memref<?x?x?x?xf32, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<gm>>, %src_base: memref<?x?x?x?xf32, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<gm>>, %pe: i32, %runtime_stride: index) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c8 = arith.constant 8 : index
@@ -26,8 +26,8 @@ module {
     %ub_ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 256>
     "tla.vector"() ({
       %scratch = tla.make_tensor_like %ub_ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 256>, !tile0 -> !tile1
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 0 : i32, mode = "get", transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 0 : i32, mode = "put", transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 0 : i32, transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
+      tla_dist.put_nbi %dst, %src, %pe, %pe, %scratch {event_id = 0 : i32, transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
     }) : () -> ()
     tla.return
   }

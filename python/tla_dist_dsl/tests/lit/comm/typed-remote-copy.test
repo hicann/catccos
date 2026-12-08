@@ -7,10 +7,10 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 // RUN: sed 's/f32/bf16/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
-// RUN: sed 's/f32/bf16/g; s/, atomic_add//g; s/{mode = "put", transport = "mte"} : !gm, !ub/{mode = "put", transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16-COMPACT
+// RUN: sed 's/f32/bf16/g; s/, atomic_add//g; s/{transport = "mte"} : !gm, !ub/{transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16-COMPACT
 // RUN: sed 's/f32/i32/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=SIGNED
 // RUN: sed 's/f32/ui32/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=UNSIGNED
-// RUN: sed 's/f32/ui32/g; s/, atomic_add//g; s/{mode = "put", transport = "mte"} : !gm, !ub/{mode = "put", transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=COMPACT
+// RUN: sed 's/f32/ui32/g; s/, atomic_add//g; s/{transport = "mte"} : !gm, !ub/{transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=COMPACT
 // RUN: sed 's/transport = "mte"/transport = "mte", compact/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=BAD-ROUTE
 // RUN: sed 's/f32/i32/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=BAD-ATOMIC
 

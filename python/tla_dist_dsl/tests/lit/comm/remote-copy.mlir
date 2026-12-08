@@ -12,7 +12,7 @@
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 256>>
 
 module {
-  tla.func @remote_copy_routes(%dst: !gm, %src: !gm, %peer: i32) {
+  tla.func @remote_copy_routes(%dst: !gm, %src: !gm, %pe: i32) {
     %ub_ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 256>
     "tla.vector"() ({
       %shape = tla.make_shape -> !tla.shape<8,16>
@@ -20,11 +20,11 @@ module {
       %layout = tla.make_layout %shape, %stride : !tla.shape<8,16>, !tla.stride<16,1> -> !tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>
       %coord = tla.make_coord -> !tla.coord<0,0>
       %scratch = tla.make_tensor %ub_ptr, %layout, %coord : !tla.ptr<f32, ub, 256>, !tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0> -> !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 0 : i32, mode = "get", transport = "mte"} : !gm, !gm, i32, i32, !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 2 : i32, mode = "put", transport = "mte", atomic_add} : !gm, !gm, i32, i32, !ub
-      // GM <-> UB routes require their corresponding explicit IR mode.
-      tla_dist.remote_copy %scratch, %src, %peer, %peer {mode = "get", transport = "mte"} : !ub, !gm, i32, i32
-      tla_dist.remote_copy %dst, %scratch, %peer, %peer {mode = "put", transport = "mte"} : !gm, !ub, i32, i32
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 0 : i32, transport = "mte"} : !gm, !gm, i32, i32, !ub
+      tla_dist.put_nbi %dst, %src, %pe, %pe, %scratch {event_id = 2 : i32, transport = "mte", atomic_add} : !gm, !gm, i32, i32, !ub
+      // GM-to-UB reads use get_nbi; UB-to-GM writes use put_nbi.
+      tla_dist.get_nbi %scratch, %src, %pe, %pe {transport = "mte"} : !ub, !gm, i32, i32
+      tla_dist.put_nbi %dst, %scratch, %pe, %pe {transport = "mte"} : !gm, !ub, i32, i32
       // Communication reserves IDs 0 and 2 before automatic flag allocation.
       %auto = tla.flag "local_auto" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>} -> !tla.flag
       tla.set_flag %auto : !tla.flag

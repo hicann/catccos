@@ -27,8 +27,8 @@ until all ranks have finished reading it.
 communication interval and the AIC core split. Only sub-block 0 of each selected
 logical AIV core performs data transfers; all AIVs still join global barriers.
 ``SWIZZLE`` configures the MMAD serpentine traversal and the communication
-block/peer grouping with rank shift. Deterministic communication assigns all
-peer contributions for a block to the same AIV in a fixed order. Its offset
+block/pe grouping with rank shift. Deterministic communication assigns all
+pe contributions for a block to the same AIV in a fixed order. Its offset
 counts groups of the selected AIVs; otherwise it scales the core split along
 the selected communication direction.
 
@@ -115,12 +115,12 @@ def comm_swizzle(
     comm_blocks_this_rank: tla.Int32,
     world_size: tla.Int32,
     comm_offset: tla.Int32,
-    peer_stride: tla.Int32,
+    pe_stride: tla.Int32,
     _swizzle: SwizzleParams,
 ) -> tuple[tla.Int32, tla.Int32]:
-    """Map a communication task to a block index and rank-shifted peer.
+    """Map a communication task to a block index and rank-shifted PE.
 
-    The caller supplies the effective group offset and peer stride, and pads
+    The caller supplies the effective group offset and pe stride, and pads
     the task count in deterministic mode. Returned block indices may lie in
     that padding; the caller must skip them and contributions from itself.
     """
@@ -132,18 +132,18 @@ def comm_swizzle(
         if tla.const_expr(not _swizzle.IS_DETERMINISTIC):
             comm_group_rows = min(comm_offset, comm_blocks_this_rank - comm_group * comm_offset)
         comm_block_idx = comm_group * comm_offset + comm_in_group % comm_group_rows
-        peer_coord = comm_in_group // comm_group_rows
+        pe_coord = comm_in_group // comm_group_rows
     else:
         comm_group_size = comm_offset * comm_blocks_this_rank
         comm_group = comm_task // comm_group_size
         comm_in_group = comm_task % comm_group_size
         comm_group_cols = min(comm_offset, world_size - comm_group * comm_offset)
         comm_block_idx = comm_in_group // comm_group_cols
-        peer_coord = comm_group * comm_offset + comm_in_group % comm_group_cols
+        pe_coord = comm_group * comm_offset + comm_in_group % comm_group_cols
 
-    peer_offset = peer_coord * peer_stride
-    peer = (peer_offset + peer_offset // world_size + comm_block_idx) % world_size
-    return comm_block_idx, peer
+    pe_offset = pe_coord * pe_stride
+    pe = (pe_offset + pe_offset // world_size + comm_block_idx) % world_size
+    return comm_block_idx, pe
 
 
 @dataclass(frozen=True)
@@ -344,13 +344,13 @@ class _CommFlags:
 def block_comm(
     output_block: tla.Tensor,
     workspace_block: tla.Tensor,
-    peer: tla.Int32,
+    pe: tla.Int32,
     buffers: _CommBuffers,
     flags: _CommFlags,
     remote_buf_idx: tla.Int32,
     _tiling: TilingParams,
 ) -> tla.Int32:
-    """Pull one communication block from peer and atomically add it to output.
+    """Pull one communication block from PE and atomically add it to output.
 
     Call inside a vector region with initialized availability flags and a
     published remote workspace. Keep the returned UB slot index across blocks
@@ -387,25 +387,25 @@ def block_comm(
         if remote_buf_idx == 0:
             tla.wait_flag(flags.remote_available_0)
             remote_ub = tla.make_tensor_like(buffers.remote_ub_ptr_0, workspace_tile, tla.arch.RowMajor)
-            tla_dist.remote_copy(
+            tla_dist.get_nbi(
                 output_tile,
                 workspace_tile,
-                tla_dist.params.CopyParams(mode="get", atomic_mode=tla.params.AtomicMode.ADD),
-                ub_tensor=remote_ub,
-                event_id=flags.remote_submit_0,
-                peer=peer,
+                pe,
+                tla_dist.params.MTERemoteCopyParams(
+                    atomic_mode=tla.params.AtomicMode.ADD, ub_workspace=remote_ub, event_id=flags.remote_submit_0
+                ),
             )
             tla.set_flag(flags.remote_available_0)
         else:
             tla.wait_flag(flags.remote_available_1)
             remote_ub = tla.make_tensor_like(buffers.remote_ub_ptr_1, workspace_tile, tla.arch.RowMajor)
-            tla_dist.remote_copy(
+            tla_dist.get_nbi(
                 output_tile,
                 workspace_tile,
-                tla_dist.params.CopyParams(mode="get", atomic_mode=tla.params.AtomicMode.ADD),
-                ub_tensor=remote_ub,
-                event_id=flags.remote_submit_1,
-                peer=peer,
+                pe,
+                tla_dist.params.MTERemoteCopyParams(
+                    atomic_mode=tla.params.AtomicMode.ADD, ub_workspace=remote_ub, event_id=flags.remote_submit_1
+                ),
             )
             tla.set_flag(flags.remote_available_1)
         remote_buf_idx = 1 - remote_buf_idx
@@ -687,33 +687,33 @@ def matmul_reduce_scatter(
             )
             blocks_this_comm = blocks_this_rank * world_size
 
-            # Swizzle [communication block, peer]. Each MMAD workspace slot
+            # Swizzle [communication block, PE]. Each MMAD workspace slot
             # contains comm_blocks_per_mmad independently scheduled blocks.
             comm_blocks_this_rank = blocks_this_rank * comm_blocks_per_mmad
             comm_tasks = comm_blocks_this_rank * world_size
             comm_offset = _tiling.comm_data_split * _swizzle.COMM_SWIZZLE_OFFSET
-            peer_stride = world_size // _tiling.comm_npu_split
+            pe_stride = world_size // _tiling.comm_npu_split
             if tla.const_expr(_swizzle.COMM_SWIZZLE_DIRECTION == 1):
                 comm_offset = _tiling.comm_npu_split * _swizzle.COMM_SWIZZLE_OFFSET
-                peer_stride = world_size // comm_offset
+                pe_stride = world_size // comm_offset
             if tla.const_expr(_swizzle.IS_DETERMINISTIC):
                 comm_offset = aiv_count * _swizzle.COMM_SWIZZLE_OFFSET
-                peer_stride = world_size
+                pe_stride = world_size
                 comm_tasks = ((comm_blocks_this_rank + comm_offset - 1) // comm_offset) * comm_offset * world_size
 
             comm_start = comm_tasks
             if aiv_id == 0 and logical_aiv_id < aiv_count:
                 comm_start = logical_aiv_id
             for comm_task in tla.range(comm_start, comm_tasks, aiv_count):
-                comm_block_idx, peer = comm_swizzle(
+                comm_block_idx, pe = comm_swizzle(
                     comm_task,
                     comm_blocks_this_rank,
                     world_size,
                     comm_offset,
-                    peer_stride,
+                    pe_stride,
                     _swizzle,
                 )
-                if comm_block_idx < comm_blocks_this_rank and peer != rank:
+                if comm_block_idx < comm_blocks_this_rank and pe != rank:
                     block_idx_in_rank = comm_block_idx // comm_blocks_per_mmad
                     comm_block_in_mmad = comm_block_idx % comm_blocks_per_mmad
                     output_block_idx = comm_idx * blocks_per_comm_in_rank + block_idx_in_rank
@@ -769,14 +769,14 @@ def matmul_reduce_scatter(
                         remote_buf_idx = block_comm(
                             output_comm_block,
                             workspace_comm_block,
-                            peer,
+                            pe,
                             comm_buffers,
                             comm_flags,
                             remote_buf_idx,
                             _tiling,
                         )
 
-            # No rank may overwrite a slot until every peer has read it.
+            # No rank may overwrite a slot until every PE has read it.
             tla.pipe_barrier(tla.pipes.ALL)
             tla_dist.barrier_all()
             if comm_idx + WORKSPACE_STAGES < comm_loops:
@@ -992,11 +992,11 @@ def run(
         aic_count = available_aics if args.block_num == -1 else args.block_num
         if aic_count > available_aics:
             raise ValueError("block_num exceeds the device's AIC count")
-        peer_aic_counts: list[int | None] = [None] * world_size
-        dist.all_gather_object(peer_aic_counts, aic_count)
-        if any(peer_aic_count != aic_count for peer_aic_count in peer_aic_counts):
+        pe_aic_counts: list[int | None] = [None] * world_size
+        dist.all_gather_object(pe_aic_counts, aic_count)
+        if any(pe_aic_count != aic_count for pe_aic_count in pe_aic_counts):
             raise RuntimeError(
-                f"all ranks must expose the same AIC count for symmetric workspace scheduling, got {peer_aic_counts}"
+                f"all ranks must expose the same AIC count for symmetric workspace scheduling, got {pe_aic_counts}"
             )
         _validate_tiling(tiling, SWIZZLE, world_size, aic_count)
         blocks_per_comm = aic_count * tiling.comm_interval
@@ -1128,7 +1128,7 @@ def run(
         all_b = [torch.empty_like(local_b) for _ in range(world_size)]
         dist.all_gather(all_a, local_a)
         dist.all_gather(all_b, local_b)
-        expected_full = sum(peer_a @ peer_b for peer_a, peer_b in zip(all_a, all_b))
+        expected_full = sum(pe_a @ pe_b for pe_a, pe_b in zip(all_a, all_b))
         expected = expected_full[
             rank * shard_m : (rank + 1) * shard_m,
             :,

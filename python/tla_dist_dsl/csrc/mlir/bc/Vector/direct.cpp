@@ -17,17 +17,40 @@ extern "C" {
 
 #if TLA_DIST_ENABLE_RDMA
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_quiet(
-    int32_t peer, int32_t qp_idx, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t event)
+    int32_t pe, int32_t qp_idx, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t event)
 {
-    aclshmemx_roce_qp_quiet(peer, qp_idx, reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), event);
+    aclshmemx_roce_qp_quiet(pe, qp_idx, reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), event);
 }
 
 #endif
 
-[aicore] __attribute__((always_inline)) void shmem_udma_quiet(int32_t peer, int32_t qp_idx)
+[aicore] __attribute__((always_inline)) void shmem_udma_quiet(int32_t pe, int32_t qp_idx)
 {
-    aclshmemx_udma_qp_quiet(peer, qp_idx);
+    aclshmemx_udma_qp_quiet(pe, qp_idx);
 }
+
+[aicore] __attribute__((always_inline)) void tla_dist_signal_op(uint64_t addr, int32_t value, int32_t op, int32_t pe)
+{
+    aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t*>(addr), value, op, pe);
+}
+
+[aicore] __attribute__((always_inline)) int32_t tla_dist_signal_wait(uint64_t addr, int32_t cmp, int32_t value)
+{
+    return aclshmem_signal_wait_until(reinterpret_cast<__gm__ int32_t*>(addr), cmp, value);
+}
+
+#define TLA_DIST_WAIT(NAME, TYPE)                                                                                \
+    [aicore] __attribute__((always_inline)) void tla_dist_wait_##NAME(uint64_t addr, TYPE value)                 \
+    {                                                                                                            \
+        aclshmem_##NAME##_wait(reinterpret_cast<__gm__ TYPE*>(addr), value);                                     \
+    }                                                                                                            \
+    [aicore] __attribute__((always_inline)) void tla_dist_wait_op_##NAME(uint64_t addr, int32_t cmp, TYPE value) \
+    {                                                                                                            \
+        aclshmem_##NAME##_wait_until(reinterpret_cast<__gm__ TYPE*>(addr), cmp, value);                          \
+    }
+
+ACLSHMEM_P2P_SYNC_TYPE_FUNC(TLA_DIST_WAIT)
+#undef TLA_DIST_WAIT
 
 #endif
 }

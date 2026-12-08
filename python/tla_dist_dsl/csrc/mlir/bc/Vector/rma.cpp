@@ -16,10 +16,10 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "shmem.h"
 
-template <typename T, bool Get, bool Roce, pipe_t Pipe>
+template <typename T, bool Get, bool Rdma>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    __ubuf__ uint8_t* scratch, int32_t peer, int32_t qp_idx, int32_t event)
+    __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event)
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -35,7 +35,7 @@ CATLASS_DEVICE void submitTile(
     auto target = basePtr(dst) + dstOffset;
     // XSCALE/HNS_1825 WQEs encode a 32-bit byte length; UDMA limits a request
     // to 256 MiB. SHMEM's typed API takes elements, including for each chunk.
-    constexpr uint64_t maxBytes = Roce ? UINT32_MAX : 256ULL * 1024 * 1024;
+    constexpr uint64_t maxBytes = Rdma ? UINT32_MAX : 256ULL * 1024 * 1024;
     constexpr uint64_t maxElements = maxBytes / sizeof(T);
     for (uint64_t row = 0; row < rows; ++row) {
         auto from = source + row * srcDesc.stride0;
@@ -46,14 +46,14 @@ CATLASS_DEVICE void submitTile(
             auto srcBytes = reinterpret_cast<__gm__ uint8_t*>(from + offset);
             auto dstBytes = reinterpret_cast<__gm__ uint8_t*>(to + offset);
             uint32_t bytes = count * sizeof(T);
-            if constexpr (Roce && Get)
-                aclshmemx_roce_qp_get_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
-            else if constexpr (Roce)
-                aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
+            if constexpr (Rdma && Get)
+                aclshmemx_roce_qp_get_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
+            else if constexpr (Rdma)
+                aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             else if constexpr (Get)
-                aclshmemx_udma_qp_get_nbi<uint8_t, Pipe>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
+                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             else
-                aclshmemx_udma_qp_put_nbi<uint8_t, Pipe>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             offset += count;
         }
     }
@@ -62,7 +62,7 @@ CATLASS_DEVICE void submitTile(
 template <typename T, Catccos::detail::CopyDirect Direction, Catccos::detail::CopyTransport Transport>
 CATLASS_DEVICE void shmemRemoteCopyGmRowMajorToGmRowMajor(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, memref_t<__ubuf__ T, 1>* ub, const TensorDesc& srcDesc,
-    const TensorDesc& dstDesc, const TensorDesc& ubDesc, int32_t peer, int32_t copyEventId)
+    const TensorDesc& dstDesc, const TensorDesc& ubDesc, int32_t pe, int32_t copyEventId)
 {
     using ArchTag = Catlass::Arch::Ascend950;
     using Layout = Catlass::layout::RowMajor;
@@ -96,13 +96,13 @@ CATLASS_DEVICE void shmemRemoteCopyGmRowMajorToGmRowMajor(
     // and scratch reuse are explicitly synchronized by the caller.
     tileRemoteCopy(
         dstTensor, dstLayout, srcTensor, srcLayout, copyShape, ubTensor, static_cast<uint32_t>(copyEventId),
-        static_cast<uint32_t>(peer));
+        static_cast<uint32_t>(pe));
 }
 
 template <typename T>
 CATLASS_DEVICE void shmemRemoteGetGmToUb(
     memref_t<__gm__ T, 2>* src, memref_t<__ubuf__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    int32_t peer)
+    int32_t pe)
 {
     uint32_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint32_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -111,7 +111,7 @@ CATLASS_DEVICE void shmemRemoteGetGmToUb(
     int64_t srcOffset = srcDesc.coord0 * srcDesc.stride0 + srcDesc.coord1 * srcDesc.stride1;
     int64_t dstOffset = dstDesc.coord0 * dstDesc.stride0 + dstDesc.coord1 * dstDesc.stride1;
     AscendC::GlobalTensor<T> remote;
-    remote.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(aclshmem_ptr(basePtr(src) + srcOffset, peer)));
+    remote.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(aclshmem_ptr(basePtr(src) + srcOffset, pe)));
     AscendC::LocalTensor<T> local(
         AscendC::TPosition::VECCALC, localAddr(dst) + static_cast<uint32_t>(dstOffset * sizeof(T)), elementCount(dst));
     AscendC::DataCopyExtParams params(
@@ -123,7 +123,7 @@ CATLASS_DEVICE void shmemRemoteGetGmToUb(
 template <typename T, bool Compact = false>
 CATLASS_DEVICE void shmemRemotePutUbToGm(
     memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    int32_t peer)
+    int32_t pe)
 {
     uint32_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint32_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -132,7 +132,7 @@ CATLASS_DEVICE void shmemRemotePutUbToGm(
     int64_t srcOffset = srcDesc.coord0 * srcDesc.stride0 + srcDesc.coord1 * srcDesc.stride1;
     int64_t dstOffset = dstDesc.coord0 * dstDesc.stride0 + dstDesc.coord1 * dstDesc.stride1;
     AscendC::GlobalTensor<T> remote;
-    remote.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(aclshmem_ptr(basePtr(dst) + dstOffset, peer)));
+    remote.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(aclshmem_ptr(basePtr(dst) + dstOffset, pe)));
     AscendC::LocalTensor<T> local(
         AscendC::TPosition::VECCALC, localAddr(src) + static_cast<uint32_t>(srcOffset * sizeof(T)), elementCount(src));
     AscendC::DataCopyExtParams params(
@@ -155,11 +155,11 @@ extern "C" {
     [aicore]                                                                                                         \
         __attribute__((always_inline)) void _mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType( \
             memref_t<__gm__ DType, 2>* src, memref_t<__gm__ DType, 2>* dst, memref_t<__ubuf__ DType, 1>* ub,         \
-            DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), DESC_ABI_PARAMS(ub), int32_t peer, int32_t copyEventId)      \
+            DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), DESC_ABI_PARAMS(ub), int32_t pe, int32_t copyEventId)        \
     {                                                                                                                \
         shmemRemoteCopyGmRowMajorToGmRowMajor<                                                                       \
             DType, Catccos::detail::CopyDirect::Direction, Catccos::detail::CopyTransport::Transport>(               \
-            src, dst, ub, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), TENSOR_DESC_12(ub), peer, copyEventId);          \
+            src, dst, ub, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), TENSOR_DESC_12(ub), pe, copyEventId);            \
     }
 
 REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, float)
@@ -173,68 +173,49 @@ REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, uint32_t)
 
 #undef REGISTER_SHMEM_REMOTE_COPY
 
-#define REGISTER_NETWORK_COPY(Name, Type, Get, Roce, Pipe)                                                          \
+#define REGISTER_NETWORK_COPY(Name, Type, Get, Rdma)                                                                \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
-        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qpIdx, int32_t event)                     \
+        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event)                       \
     {                                                                                                               \
-        submitTile<Type, Get, Roce, Pipe>(                                                                          \
+        submitTile<Type, Get, Rdma>(                                                                                \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
-            peer, qpIdx, event);                                                                                    \
+            pe, qpIdx, event);                                                                                      \
     }
 
-#define REGISTER_SCALAR_UDMA_COPY(Name, Type, Get)                                                                \
-    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                             \
-        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), \
-        int32_t peer, int32_t qpIdx)                                                                              \
-    {                                                                                                             \
-        submitTile<Type, Get, false, PIPE_S>(                                                                     \
-            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), nullptr, peer, qpIdx, 0);                         \
-    }
-
-#define REGISTER_UDMA_COPIES(Type, Suffix)                                            \
-    REGISTER_NETWORK_COPY(shmem_udma_mte3_get##Suffix, Type, true, false, PIPE_MTE3)  \
-    REGISTER_NETWORK_COPY(shmem_udma_mte3_put##Suffix, Type, false, false, PIPE_MTE3) \
-    REGISTER_SCALAR_UDMA_COPY(shmem_udma_s_get##Suffix, Type, true)                   \
-    REGISTER_SCALAR_UDMA_COPY(shmem_udma_s_put##Suffix, Type, false)
-
-REGISTER_UDMA_COPIES(float, )
-REGISTER_UDMA_COPIES(bfloat16_t, _bfloat16_t)
+REGISTER_NETWORK_COPY(shmem_udma_get, float, true, false)
+REGISTER_NETWORK_COPY(shmem_udma_put, float, false, false)
+REGISTER_NETWORK_COPY(shmem_udma_get_bfloat16_t, bfloat16_t, true, false)
+REGISTER_NETWORK_COPY(shmem_udma_put_bfloat16_t, bfloat16_t, false, false)
 
 #if TLA_DIST_ENABLE_RDMA
-#define REGISTER_RDMA_COPIES(Type, Suffix)                                     \
-    REGISTER_NETWORK_COPY(shmem_rdma_get##Suffix, Type, true, true, PIPE_MTE3) \
-    REGISTER_NETWORK_COPY(shmem_rdma_put##Suffix, Type, false, true, PIPE_MTE3)
-
-REGISTER_RDMA_COPIES(float, )
-REGISTER_RDMA_COPIES(bfloat16_t, _bfloat16_t)
-
-#undef REGISTER_RDMA_COPIES
+REGISTER_NETWORK_COPY(shmem_rdma_get, float, true, true)
+REGISTER_NETWORK_COPY(shmem_rdma_put, float, false, true)
+REGISTER_NETWORK_COPY(shmem_rdma_get_bfloat16_t, bfloat16_t, true, true)
+REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
 #endif
 
-#undef REGISTER_UDMA_COPIES
-#undef REGISTER_SCALAR_UDMA_COPY
 #undef REGISTER_NETWORK_COPY
 
 #define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \
         memref_t<__gm__ T, 2>* src, memref_t<__ubuf__ T, 1>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),         \
-        int32_t peer)                                                                                                 \
+        int32_t pe)                                                                                                   \
     {                                                                                                                 \
-        shmemRemoteGetGmToUb(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                               \
+        shmemRemoteGetGmToUb(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                                 \
     }                                                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_put_ub_row_major_to_gm_row_major_##T(      \
         memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),         \
-        int32_t peer)                                                                                                 \
+        int32_t pe)                                                                                                   \
     {                                                                                                                 \
-        shmemRemotePutUbToGm(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                               \
+        shmemRemotePutUbToGm(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                                 \
     }                                                                                                                 \
     [aicore]                                                                                                          \
         __attribute__((always_inline)) void _mlir_ciface_shmem_remote_put_ub_row_major_to_gm_row_major_##T##_compact( \
             memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),     \
-            int32_t peer)                                                                                             \
+            int32_t pe)                                                                                               \
     {                                                                                                                 \
-        shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                      \
+        shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                        \
     }
 
 REGISTER_SHMEM_DIRECT_COPY(float)

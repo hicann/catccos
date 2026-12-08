@@ -60,8 +60,8 @@ def dispatch_slice(
                     tla.Int32(0),
                     tla.Int32(0),
                 )
-                for peer in tla.range(0, _layout.dispatch.world, 1):
-                    count = dispatch.peer_count(prefix_ub, expert, peer, _layout.dispatch)
+                for pe in tla.range(0, _layout.dispatch.world, 1):
+                    count = dispatch.pe_count(prefix_ub, expert, pe, _layout.dispatch)
                     minimum, maximum, total = (
                         min(minimum, count),
                         max(maximum, count),

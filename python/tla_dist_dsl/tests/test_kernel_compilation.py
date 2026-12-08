@@ -77,3 +77,33 @@ def test_prefetch_links_per_issuing_core(tmp_path, cube, vector, templates):
     assert artifact.kernel_binary_path.is_file()
     manifest = json.loads((artifact.kernel_binary_path.parent / "manifest.json").read_text())
     assert [Path(p).name for p in manifest["helper_bitcode_files"]] == [f"meta_op.{t}.c310.bc" for t in templates]
+
+
+@tla.kernel
+def _signal_exchange(
+    words: tla.Tensor, observed: tla.Tensor, team: tla.Int32, pe: tla.Int32, mixed: tla.Constexpr[bool]
+):
+    if tla.const_expr(mixed):
+        with tla.cube():
+            tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vector():
+        tla_dist.sync("mte", team)
+        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
+            word = tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, 3))
+            tla_dist.signal_op(word, 7, tla_dist.SignalOp.SIGNAL_SET, pe)
+            tla_dist.wait(word, 0)
+            tla_dist.wait_op(word, tla_dist.CMP_GT, 1)
+            observed[0, 0] = tla_dist.signal_wait(word, tla_dist.CMP_EQ, 7)
+        tla_dist.barrier(team)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_signal_exchange_links_device_bitcode(tmp_path, mixed):
+    word = tla.make_fake_tensor(tla.Int32, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
+    artifact = tla_dist.compile(
+        _signal_exchange,
+        type_args=(word, word, tla.Int32(0), tla.Int32(0), mixed),
+        arch_scope="aic.c310" if mixed else "aiv.c310",
+        cache_dir=tmp_path,
+    )
+    assert artifact.kernel_binary_path.is_file()

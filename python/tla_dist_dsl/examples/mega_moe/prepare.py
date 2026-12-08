@@ -311,7 +311,9 @@ def publish_routes(
                             layoutTag=tla.arch.RowMajor,
                         ),
                     )
-                    tla_dist.remote_copy(dst, src, peer=expert // _layout.experts_per_rank)
+                    tla_dist.put_nbi(
+                        dst, src, expert // _layout.experts_per_rank, tla_dist.params.MTERemoteCopyParams()
+                    )
                 set_ring(buffer, free)
         for final_buffer in tla.range(0, _plan.ring_buffers, 1):
             wait_ring(final_buffer, free)
@@ -350,11 +352,11 @@ def publish_routes(
                         layoutTag=tla.arch.RowMajor,
                     ),
                 )
-                tla_dist.remote_copy(
+                tla_dist.put_nbi(
                     count_dst,
                     count_src,
-                    tla_dist.params.CopyParams(compact=True),
-                    peer=publish_expert // _layout.experts_per_rank,
+                    publish_expert // _layout.experts_per_rank,
+                    tla_dist.params.MTERemoteCopyParams(compact=True),
                 )
             else:
                 count_src = tla.make_tensor(
@@ -373,11 +375,11 @@ def publish_routes(
                         layoutTag=tla.arch.RowMajor,
                     ),
                 )
-                tla_dist.remote_copy(
+                tla_dist.put_nbi(
                     count_dst,
                     count_src,
-                    tla_dist.params.CopyParams(compact=True),
-                    peer=publish_expert // _layout.experts_per_rank,
+                    publish_expert // _layout.experts_per_rank,
+                    tla_dist.params.MTERemoteCopyParams(compact=True),
                 )
             if offset % 8 != 0:
                 tla.set_flag(sent)

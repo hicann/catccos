@@ -8,7 +8,7 @@ MTE/SHMEM、TopkWeightsPrefetch=false、COMBINE_NO_QUANT。
 | 实际每卡 token 数 | GMM1 权重列布局 | Dispatch | Combine 行缓冲 |
 | --- | --- | --- | --- |
 | `1 <= B <= 256`，`world <= 8` | `[gate128, up128]`，每对执行一次物理 N256 投影 | 按来源 rank 的前缀定位并搬运连续行 | 6 槽 |
-| `B > 256` | `[gate \| up]`，分别执行 gate 和 up 投影 | 轮询 peer 配额 | 2 槽 |
+| `B > 256` | `[gate \| up]`，分别执行 gate 和 up 投影 | 轮询 PE 配额 | 2 槽 |
 
 Decode 的默认 wave 预算为 `ceil_div(2 * AIC 核数, ceil_div(intermediate, 128))`。
 源 rank 在本卡打包完成后直发路由，再按来源 rank 发布带 epoch 的 count。

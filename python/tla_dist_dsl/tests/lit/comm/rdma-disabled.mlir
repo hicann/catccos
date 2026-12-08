@@ -8,20 +8,20 @@
 
 // UNSUPPORTED: rdma
 // RUN: sed '/tla_dist.quiet/d' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=COPY
-// RUN: sed '/tla_dist.quiet/d; s/mode = "get"/mode = "put"/' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=COPY
-// RUN: sed '/tla_dist.remote_copy/d' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=QUIET
-// COPY: error: 'tla_dist.remote_copy' op RDMA is not enabled in this build
+// RUN: sed '/tla_dist.quiet/d; s/tla_dist.get_nbi/tla_dist.put_nbi/' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=COPY
+// RUN: sed '/tla_dist.get_nbi/d' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=QUIET
+// COPY: error: 'tla_dist.{{get|put}}_nbi' op RDMA is not enabled in this build
 // QUIET: error: 'tla_dist.quiet' op RDMA is not enabled in this build
 
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
 module {
-  tla.func @rdma_disabled(%dst: !gm, %src: !gm, %peer: i32) {
+  tla.func @rdma_disabled(%dst: !gm, %src: !gm, %pe: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
       %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %ub {event_id = 0 : i32, mode = "get", transport = "rdma"} : !gm, !gm, i32, i32, !ub
-      tla_dist.quiet %peer, %peer, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.quiet %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
     }) : () -> ()
     tla.return
   }

@@ -12,17 +12,17 @@
 // GET/PUT and quiet lowering.
 // RUN: %tla_dist_compile %t/copy.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
 // CHECK-LABEL: func.func @rdma(
-// CHECK-SAME: %[[RDMA_PEER:[a-zA-Z0-9_]+]]: i32, %[[RDMA_QP:[a-zA-Z0-9_]+]]: i32)
+// CHECK-SAME: %[[RDMA_PE:[a-zA-Z0-9_]+]]: i32, %[[RDMA_QP:[a-zA-Z0-9_]+]]: i32)
 // CHECK-DAG: %[[RDMA_EVENT:.*]] = llvm.mlir.constant(0 : i32) : i32
 // CHECK: hivm.hir.set_flag[<PIPE_MTE3>, <PIPE_S>, <EVENT_ID1>]
 // CHECK: hivm.hir.wait_flag[<PIPE_MTE3>, <PIPE_S>, <EVENT_ID1>]
 // CHECK: call @shmem_rdma_get(
-// CHECK-SAME: %[[RDMA_PEER]], %[[RDMA_QP]], %[[RDMA_EVENT]])
+// CHECK-SAME: %[[RDMA_PE]], %[[RDMA_QP]], %[[RDMA_EVENT]])
 // CHECK-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32) -> ()
 // CHECK: call @shmem_rdma_put(
-// CHECK-SAME: %[[RDMA_PEER]], %[[RDMA_QP]], %[[RDMA_EVENT]])
+// CHECK-SAME: %[[RDMA_PE]], %[[RDMA_QP]], %[[RDMA_EVENT]])
 // CHECK-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32) -> ()
-// CHECK: call @shmem_rdma_quiet(%[[RDMA_PEER]], %[[RDMA_QP]], {{.*}}, %[[RDMA_EVENT]])
+// CHECK: call @shmem_rdma_quiet(%[[RDMA_PE]], %[[RDMA_QP]], {{.*}}, %[[RDMA_EVENT]])
 // CHECK-SAME: : (i32, i32, memref<?xi8, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32) -> ()
 
 // Check BF16 GET/PUT entry points with the same copy fixture.
@@ -55,7 +55,7 @@
 // Each module is compiled separately because CATLASS allocates ids module-wide.
 // RUN: %tla_dist_compile %t/flags.mlir -o - | %filecheck %s --check-prefixes=RDMA,%rdma_backend --implicit-check-not=tla.flag
 // Quiet alone must reserve every required direction.
-// RUN: sed '/tla_dist.remote_copy/d' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefixes=QUIET,%rdma_backend --implicit-check-not=tla.flag
+// RUN: sed '/tla_dist.get_nbi/d; /tla_dist.put_nbi/d' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefixes=QUIET,%rdma_backend --implicit-check-not=tla.flag
 // Submission alone also needs CQ polling events when its queue fills.
 // RUN: sed '/tla_dist.quiet/d' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefixes=COPY,%rdma_backend --implicit-check-not=tla.flag
 // Repeated submissions and quiet share one reservation per direction and ID.
@@ -104,16 +104,16 @@
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
 module {
-  tla.func @rdma(%dst: !gm, %src: !gm, %peer: i32, %qp: i32) {
+  tla.func @rdma(%dst: !gm, %src: !gm, %pe: i32, %qp: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
       %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
       %auto = tla.flag "reverse_auto" {src_pipe = #tla.pipe<mte3>, dst_pipe = #tla.pipe<scalar>} -> !tla.flag
       tla.set_flag %auto : !tla.flag
       tla.wait_flag %auto : !tla.flag
-      tla_dist.remote_copy %dst, %src, %peer, %qp, %ub {event_id = 0 : i32, mode = "get", transport = "rdma"} : !gm, !gm, i32, i32, !ub
-      tla_dist.remote_copy %dst, %src, %peer, %qp, %ub {event_id = 0 : i32, mode = "put", transport = "rdma"} : !gm, !gm, i32, i32, !ub
-      tla_dist.quiet %peer, %qp, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %qp, %ub {event_id = 0 : i32, transport = "rdma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.put_nbi %dst, %src, %pe, %qp, %ub {event_id = 0 : i32, transport = "rdma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.quiet %pe, %qp, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
     }) : () -> ()
     tla.return
   }
@@ -123,7 +123,7 @@ module {
 !layout = !tla.layout<!tla.shape<1,32>, !tla.stride<32,1>, !tla.shape<1,32>, RowMajor>
 !ub = !tla.tensor<!layout, !tla.coord<0,1>, !tla.ptr<f32, ub, 32>>
 module {
-  tla.func @quiet_offset(%peer: i32) {
+  tla.func @quiet_offset(%pe: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 256} -> !tla.ptr<f32, ub, 32>
       %shape = tla.make_shape -> !tla.shape<1,32>
@@ -131,7 +131,7 @@ module {
       %layout = tla.make_layout %shape, %stride : !tla.shape<1,32>, !tla.stride<32,1> -> !layout
       %coord = tla.make_coord -> !tla.coord<0,1>
       %ub = tla.make_tensor %ptr, %layout, %coord : !tla.ptr<f32, ub, 32>, !layout, !tla.coord<0,1> -> !ub
-      tla_dist.quiet %peer, %peer, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
+      tla_dist.quiet %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
     }) : () -> ()
     tla.return
   }
@@ -141,7 +141,7 @@ module {
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
 module {
-  tla.func @rdma_flags(%dst: !gm, %src: !gm, %peer: i32) {
+  tla.func @rdma_flags(%dst: !gm, %src: !gm, %pe: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
       %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
@@ -154,9 +154,9 @@ module {
       tla.wait_flag %reverse : !tla.flag
       tla.set_flag %cq : !tla.flag
       tla.wait_flag %cq : !tla.flag
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %ub {event_id = 0 : i32, mode = "get", transport = "rdma"} : !gm, !gm, i32, i32, !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %ub {event_id = 0 : i32, mode = "put", transport = "rdma"} : !gm, !gm, i32, i32, !ub
-      tla_dist.quiet %peer, %peer, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.put_nbi %dst, %src, %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.quiet %pe, %pe, %ub {event_id = 0 : i32, transport = "rdma"} : i32, i32, !ub
     }) : () -> ()
     tla.return
   }

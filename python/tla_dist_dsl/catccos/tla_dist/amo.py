@@ -6,6 +6,6 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Device atomic operations. Atomic accumulation during a copy is configured through CopyParams."""
+"""Device atomic operations. Atomic accumulation during a copy is configured through xxxRemoteCopyParams."""
 
 __all__ = []

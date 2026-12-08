@@ -87,7 +87,7 @@ def send_rows(output, metadata, expanded, scratch, begin, count, _layout: Combin
             tla.copy(ub, src)
             set_ring(slot, loaded)
             wait_ring(slot, loaded)
-            peer, token, expert_slot = meta[row, 0], meta[row, 1], meta[row, 2]
+            pe, token, expert_slot = meta[row, 0], meta[row, 1], meta[row, 2]
             dst = tla.make_tensor(
                 expanded.ptr
                 + (token.to(tla.Int64) * tla.Int64(_layout.topk) + expert_slot.to(tla.Int64)) * tla.Int64(width),
@@ -97,7 +97,7 @@ def send_rows(output, metadata, expanded, scratch, begin, count, _layout: Combin
                     layoutTag=tla.arch.RowMajor,
                 ),
             )
-            tla_dist.remote_copy(dst, ub, tla_dist.params.CopyParams(mode="put"), peer=peer)
+            tla_dist.put_nbi(dst, ub, pe, tla_dist.params.MTERemoteCopyParams())
             set_ring(slot, free)
         for final_slot in tla.range(0, min(rows, buffers), 1):
             wait_ring(final_slot, free)

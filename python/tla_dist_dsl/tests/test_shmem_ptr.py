@@ -22,7 +22,7 @@ from catccos.tla_dist.compiler import _execution
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
 from catlass import tla
 from catlass.execution_lowering import TlaLoweringError
-from end_to_end.test_shmem_ptr import load_from_peer
+from end_to_end.test_shmem_ptr import load_from_pe
 
 
 def _args(mixed):
@@ -32,7 +32,7 @@ def _args(mixed):
 
 def test_shmem_ptr_frontend_preserves_pointee():
     assert "shmem_ptr" in tla_dist.__all__
-    ir = load_from_peer.dump_mlir(type_args=_args(False))
+    ir = load_from_pe.dump_mlir(type_args=_args(False))
     op = next(line for line in ir.splitlines() if '"tla_dist.shmem_ptr"' in line)
     assert "(!tla.ptr<f32, gm, 4>, i32) -> !tla.ptr<f32, gm, 4>" in op
     assert "tla.ptrtoint" not in ir
@@ -43,15 +43,15 @@ def test_shmem_ptr_frontend_preserves_pointee():
 @pytest.mark.parametrize("dynamic_offset", [False, True])
 def test_shmem_ptr_copies_declared_alignment(tmp_path, source_dtype, alignment, dynamic_offset):
     @tla.kernel
-    def kernel(src: tla.Tensor, peer: tla.Int32):
+    def kernel(src: tla.Tensor, pe: tla.Int32):
         with tla.vector():
             byte_ptr = tla.recast_ptr(src.ptr, dtype=tla.Int8)
             if tla.const_expr(dynamic_offset):
-                byte_ptr = byte_ptr + peer
+                byte_ptr = byte_ptr + pe
             else:
                 byte_ptr = byte_ptr + 1
             word_ptr = tla.recast_ptr(byte_ptr, dtype=tla.Int32)
-            tla_dist.shmem_ptr(word_ptr, peer)
+            tla_dist.shmem_ptr(word_ptr, pe=pe)
 
     src = tla.make_fake_tensor(source_dtype, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
     ir = kernel.dump_mlir(type_args=(src, tla.Int32(1)))
@@ -95,9 +95,9 @@ def test_shmem_ptr_verifies_result_type(tmp_path, result_type, error):
     source = tmp_path / "shmem_ptr.mlir"
     source.write_text(
         f"""module {{
-  tla.func @invalid_result(%ptr: !tla.ptr<f32, gm, 4>, %peer: i32) {{
+  tla.func @invalid_result(%ptr: !tla.ptr<f32, gm, 4>, %pe: i32) {{
     "tla.vector"() ({{
-      %remote = tla_dist.shmem_ptr %ptr, %peer : !tla.ptr<f32, gm, 4> -> {result_type}
+      %remote = tla_dist.shmem_ptr %ptr, %pe : !tla.ptr<f32, gm, 4> -> {result_type}
     }}) : () -> ()
     tla.return
   }}
@@ -114,7 +114,7 @@ def test_shmem_ptr_lowers_to_aiv_call(tmp_path):
     if compiler is None:
         pytest.skip("build the DSL compiler to run this test")
     source = tmp_path / "shmem_ptr.mlir"
-    source.write_text(load_from_peer.dump_mlir(type_args=_args(False)))
+    source.write_text(load_from_pe.dump_mlir(type_args=_args(False)))
     result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "tla_dist.shmem_ptr" not in result.stdout
@@ -128,7 +128,7 @@ def test_shmem_ptr_links_device_bitcode(tmp_path, mixed):
     if resolve_tla_dist_compile() is None or _execution._find_hivmc_a5() is None:
         pytest.skip("build the DSL compiler and configure CANN to check device linkage")
     artifact = tla_dist.compile(
-        load_from_peer,
+        load_from_pe,
         type_args=_args(mixed),
         arch_scope="aic.c310" if mixed else "aiv.c310",
         cache_dir=tmp_path,

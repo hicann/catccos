@@ -34,7 +34,7 @@ for slower builds or larger rank counts.
 Coverage:
 
 - MTE GM→GM GET and PUT, both overwrite and atomic ADD.
-- GM→UB GET and UB→GM PUT, explicit and inferred modes.
+- GM→UB GET and UB→GM PUT.
 - Aligned tiles, tail columns, distinct padded source/destination row strides,
   static descriptors and dynamic shape/stride arguments.
 - Repeated copies with explicit completion waits before UB reuse, and ordinary
@@ -42,7 +42,7 @@ Coverage:
 - Device `barrier_all()` visibility: a ring PUT is read back with GET inside
   the same kernel over three rounds, with two participating AIVs per rank.
 - Source preservation and destination padding guards.
-- Remote Int32 stores to the local PE and a directly mapped peer.
+- Remote Int32 stores to the local PE and a directly mapped PE.
 - BF16 GET/PUT on all four routes, including odd tail columns, dynamic row
   strides and compact UB→GM PUT. BF16 results are compared as 16-bit words to
   verify signed zeros, subnormals, infinities and NaN payloads without rounding.
@@ -53,11 +53,34 @@ hardware from Ascend 950PR&950DT products are unavailable. Compilation and numer
 ranks together. Each rank uses its own temporary compilation cache, and SHMEM
 allocations are freed before the process group is destroyed.
 
+## Device sync, barrier and signal/wait
+
+Run on two directly mapped Ascend 950 devices. Both AIVs enter each collective.
+For each of six rendezvous, the issuing AIV writes a rank-specific marker and
+reads the other PE's marker after synchronization. The test uses a newly created
+two-PE team for `sync(team)`, `sync("mte", team)` and `barrier(team)`, and WORLD
+for `sync_all()`, `sync_all("mte")` and `barrier_all()`.
+
+Four request/reply cases exercise SET with each wait API and ADD with
+`signal_wait`. Each PE checks the observed value and the entire buffer around
+the signal at index 3. Peer ADD requires signed 32-bit P2P DMA_ADD support in
+both directions. A separate local-PE ADD case exercises accumulation on both
+devices even when the peer ADD case reports a skip.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+timeout --signal=TERM --kill-after=15s 180s \
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync_signal.py
+```
+
+Select a single case with `--case collectives`, `set/wait`, `set/wait_op`,
+`set/signal_wait`, `local-add/signal_wait` or `add/signal_wait`.
+
 ## SHMEM pointer translation
 
-`test_shmem_ptr.py` runs on two Ascend 950 devices with a direct peer
+`test_shmem_ptr.py` runs on two Ascend 950 devices with a direct PE
 mapping. Each rank creates a symmetric FP32 tensor, translates `src.ptr + 1`
-to its peer, and reads the second element through a tensor view. Rank 0 checks
+to its PE, and reads the second element through a tensor view. Rank 0 checks
 for `101.0` and rank 1 checks for `1.0`, with sentinel checks on the remaining
 output elements. The script runs the same kernel in AIV and mixed AIC/AIV modes.
 The default pytest suite imports the kernel for IR and bitcode linkage checks.
@@ -79,7 +102,7 @@ hardware core barrier template used by the fused example. Only sub-block 0
 copies data; both AIVs join every device barrier.
 
 MTE atomic PUT tests require P2P DMA_ADD support between the selected devices.
-All 37 MTE cases run, including three atomic PUT copy geometries and the PUT
+MTE cases include three atomic PUT copy geometries and the PUT
 variant of the atomic-state reset test.
 
 Build CATCCOS with `build.sh` and install the SHMEM Python package from the
@@ -107,9 +130,8 @@ torchrun --standalone --nproc-per-node=2 \
 RDMA needs configured interfaces on every selected device; UDMA needs device
 UDMA support. Two ranks cover all current cases. Initialization failures fail the run.
 
-- Case counts: MTE 27, RDMA 14, UDMA 23.
 - RDMA/UDMA cover GET/PUT, AIV and mixed-AIV, static/dynamic layouts, padded
-  tails, GM storage offsets and UB tile offsets; UDMA covers both WQE pipes.
+  tails, GM storage offsets and UB tile offsets. UDMA submits through MTE3.
 - Ordinary cases use a zero-offset UB scratch: 128 bytes for RDMA and 256 bytes
   for UDMA, both 32-byte aligned. Each transport has one `boundary/ub-offset`
   case that passes the second row of a larger UB allocation.
@@ -124,7 +146,7 @@ Use `--list` to list cases without initializing SHMEM or an NPU, and
 ```bash
 python tests/end_to_end/test_remote_copy_mte.py --list
 python tests/end_to_end/test_remote_copy_rdma.py --list
-python tests/end_to_end/test_remote_copy_udma.py --list --case basic/s/put
+python tests/end_to_end/test_remote_copy_udma.py --list --case basic/mte3/put
 # With the same NPU environment as above:
 torchrun --standalone --nproc-per-node=2 \
   tests/end_to_end/test_remote_copy_mte.py --case gm-to-gm/copy
@@ -139,10 +161,9 @@ Large contiguous segments are split into NBI requests: RDMA fits at most
 `UINT32_MAX / sizeof(T)` whole elements in one request, where `T` is FP32 or
 BF16. UDMA uses at most 256 MiB per request. Contiguous tiles are merged before
 splitting and padded tiles are split within each row. The caller still issues quiet for completion.
-SDMA device lowering is unimplemented.
 
-Integer `event_id` validation:
-all 27 MTE and 23 UDMA cases passed. The MTE double-buffered Matmul-ReduceScatter
+In the earlier integer `event_id` validation run, all 27 MTE and 23 UDMA
+cases in that suite passed. The MTE double-buffered Matmul-ReduceScatter
 example also passed on both ranks with its default dimensions.
 All 14 RDMA kernels lowered and linked for XSCALE and both HNS_1825 PI modes
 (42 device binaries). RDMA device execution remains pending: the installed
@@ -158,9 +179,6 @@ and HNS polls when `head - tail + 10 >= D`. Then quiet and compare all results.
 This keeps the default case count unchanged.
 
 RDMA/UDMA tests use `ShmemRuntime(..., qp_num=2)`. The `multi-qp/` cases
-run two AIVs against the same peer, using sub-block indices 0 and 1 as their
-QPs and checking both destination tiles. These cover GET/PUT, including both
-UDMA WQE pipes; other cases use the default QP 0.
-Submission and quiet share `CopyParams` in the multi-QP kernels.
-
-Frontend tests check that MTE ignores both nonzero constant and runtime QP values.
+run two AIVs against the same PE, using sub-block indices 0 and 1 as their
+QPs and checking both destination tiles. These cover GET and PUT with separate queue indices.
+Submission and quiet share the same transport-specific parameters. Other cases use QP 0.

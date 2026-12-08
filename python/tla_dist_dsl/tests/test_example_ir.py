@@ -22,12 +22,11 @@ def test_matmul_reduce_scatter_emits_communication_ir():
     source = Path(__file__).resolve().parents[1] / "examples/fusion_ops/matmul_reduce_scatter.py"
     module = runpy.run_path(str(source))
     ir = module["dump_tlair"]()
-    copies = [line for line in ir.splitlines() if '"tla_dist.remote_copy"' in line]
+    copies = [line for line in ir.splitlines() if '"tla_dist.get_nbi"' in line]
     assert copies
     assert '"tla_dist.barrier_all"' in ir
     for copy in copies:
         assert "atomic_add" in copy
-        assert 'mode = "get"' in copy
         assert 'transport = "mte"' in copy
     assert "tla.cross_core_set_flag" in ir
     assert "tla.cross_core_wait_flag" in ir

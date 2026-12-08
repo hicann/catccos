@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Standalone MTE remote_copy E2E tests; launch with torchrun."""
+"""Standalone MTE get_nbi/put_nbi E2E tests; launch with torchrun."""
 
 # Stage failures are gathered and raised on every rank before continuing.
 # ruff: noqa: BLE001
@@ -39,7 +39,7 @@ class CopyCase:
     rows: int
     columns: int
     route: str = "gm_to_gm"
-    mode: str | None = None
+    mode: str = "get"
     atomic: bool = False
     reset_atomic: bool = False
     repeats: int = 2
@@ -48,20 +48,20 @@ class CopyCase:
 
 
 @tla.kernel
-def remote_store_word(dst: tla.Tensor, rank: tla.Int32, peer: tla.Int32, count: tla.Int32):
+def remote_store_word(dst: tla.Tensor, rank: tla.Int32, pe: tla.Int32, count: tla.Int32):
     with tla.cube():
         tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
         if tla.arch.sub_block_idx() == 0:
             row = dst.ptr + rank * 16
-            remote = tla_dist.shmem_ptr(row, peer)
+            remote = tla_dist.shmem_ptr(row, pe)
             tla.arch.store_bypass_dcache(remote, count)
             tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(row + 1, rank), -count)
             tla.arch.store_bypass_dcache(remote + 2, count)
 
 
 @tla.kernel
-def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[CopyCase]):
+def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[CopyCase]):
     # Bind compact physical buffers on the host and crop logical columns here,
     # retaining each buffer's distinct physical row stride in the tile descriptor.
     tile_shape = tla.make_shape(case.rows, case.columns)
@@ -84,8 +84,9 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
     if tla.const_expr(case.route != "gm_to_gm"):
         submit = tla.flag("copy_submit", tla.pipes.MTE2, tla.pipes.MTE3, id=0)
     complete = tla.flag("copy_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=0)
-    params = tla_dist.params.CopyParams(
-        mode=case.mode,
+    params = tla_dist.params.MTERemoteCopyParams(
+        ub_workspace=scratch if case.route == "gm_to_gm" else None,
+        event_id=0 if case.route == "gm_to_gm" else None,
         compact=case.compact,
         atomic_mode=tla_dist.params.AtomicMode.ADD if case.atomic else tla_dist.params.AtomicMode.NONE,
     )
@@ -97,16 +98,12 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             for _ in tla.range(case.repeats):
                 if tla.const_expr(case.route == "gm_to_gm"):
-                    tla_dist.remote_copy(
-                        dst,
-                        src,
-                        params,
-                        peer=peer,
-                        ub_tensor=scratch,
-                        event_id=0,
-                    )
+                    if tla.const_expr(case.mode == "get"):
+                        tla_dist.get_nbi(dst, src, pe, params)
+                    else:
+                        tla_dist.put_nbi(dst, src, pe, params)
                 elif tla.const_expr(case.route == "gm_to_ub"):
-                    tla_dist.remote_copy(scratch, src, params, peer=peer)
+                    tla_dist.get_nbi(scratch, src, pe, params)
                     tla.set_flag(submit)
                     tla.wait_flag(submit)
                     tla.copy(dst, scratch)
@@ -126,20 +123,17 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
                         tla.copy(scratch, src)
                     tla.set_flag(submit)
                     tla.wait_flag(submit)
-                    tla_dist.remote_copy(dst, scratch, params, peer=peer)
+                    tla_dist.put_nbi(dst, scratch, pe, params)
                 # Wait for the final store before reusing this UB slot.
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
 
             if tla.const_expr(case.reset_atomic):
-                tla_dist.remote_copy(
-                    dst,
-                    src,
-                    tla_dist.params.CopyParams(mode=case.mode),
-                    peer=peer,
-                    ub_tensor=scratch,
-                    event_id=0,
-                )
+                reset_params = tla_dist.params.MTERemoteCopyParams(ub_workspace=scratch, event_id=0)
+                if tla.const_expr(case.mode == "get"):
+                    tla_dist.get_nbi(dst, src, pe, reset_params)
+                else:
+                    tla_dist.put_nbi(dst, src, pe, reset_params)
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
         # Idle AIVs also participate; completion waits precede rank visibility.
@@ -151,7 +145,7 @@ def barrier_visibility(
     dst: tla.Tensor,
     src: tla.Tensor,
     observed: tla.Tensor,
-    peer: tla.Int32,
+    pe: tla.Int32,
     case: tla.Constexpr[CopyCase],
 ):
     padded_columns = ((case.columns + 7) // 8) * 8
@@ -165,6 +159,7 @@ def barrier_visibility(
             layoutTag=tla.arch.RowMajor,
         ),
     )
+    copy_params = tla_dist.params.MTERemoteCopyParams(ub_workspace=scratch, event_id=0)
     complete = tla.flag("barrier_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=0)
     tile_shape = tla.make_shape(case.rows, case.columns)
     with tla.cube():
@@ -174,27 +169,13 @@ def barrier_visibility(
             source_tile = tla.tile_view(src, tile_shape, tla.make_coord(iteration, 0))
             observed_tile = tla.tile_view(observed, tile_shape, tla.make_coord(iteration, 0))
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-                tla_dist.remote_copy(
-                    dst,
-                    source_tile,
-                    tla_dist.params.CopyParams(mode="put"),
-                    peer=peer,
-                    ub_tensor=scratch,
-                    event_id=0,
-                )
+                tla_dist.put_nbi(dst, source_tile, pe, copy_params)
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Read back the next rank's destination only after all writers finish.
             tla_dist.barrier_all()
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-                tla_dist.remote_copy(
-                    observed_tile,
-                    dst,
-                    tla_dist.params.CopyParams(mode="get"),
-                    peer=peer,
-                    ub_tensor=scratch,
-                    event_id=0,
-                )
+                tla_dist.get_nbi(observed_tile, dst, pe, copy_params)
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Readers must finish before the next iteration overwrites dst.
@@ -255,12 +236,12 @@ def _run_copy(runtime, allocate, geometry, case):
     except Exception as exc:
         error = f"input preparation failed: {type(exc).__name__}: {exc}"
     runtime.check_errors(error)
-    artifact = runtime.compile(remote_copy, *args)
+    artifact = runtime.compile(copy_kernel, *args)
     # CopyCase is a compile-time argument and has no launch ABI slot.
     runtime.launch(artifact, *args[:-1])
 
     # GET pulls from the next rank; PUT receives the previous rank's data.
-    is_get = case.mode == "get" or case.route == "gm_to_ub"
+    is_get = case.mode == "get"
     source_rank = (runtime.rank + (1 if is_get else -1)) % runtime.world_size
     expected = runtime.torch.full((rows, dst_stride), SENTINEL, dtype=dtype)
     values = _source(runtime, source_rank, rows, columns, case.bf16)
@@ -280,13 +261,13 @@ def _run_copy(runtime, allocate, geometry, case):
 
 def _run_remote_store(runtime, allocate):
     rank = runtime.rank
-    peer = (rank + 1) % runtime.world_size
+    pe = (rank + 1) % runtime.world_size
     previous = (rank - 1) % runtime.world_size
     shape = (runtime.world_size, 16)
     target = allocate(shape, runtime.torch.int32)
     target.fill_(-1)
     view = _tensor(runtime, target, dynamic=True)
-    args = view, runtime.dsl.Int32(rank), runtime.dsl.Int32(peer)
+    args = view, runtime.dsl.Int32(rank), runtime.dsl.Int32(pe)
     artifact = runtime.compile(remote_store_word, *args, runtime.dsl.Int32(rank + 1))
     expected = runtime.torch.full(shape, -1, dtype=runtime.torch.int32)
     for round_start in (10, 20, 30):
@@ -460,14 +441,11 @@ def iter_cases():
             geometry,
             CopyCase(*geometry[:2], mode=mode, atomic=atomic),
         )
-    for (layout, geometry), (route, mode), infer in product(
-        GEOMETRIES.items(), (("gm_to_ub", "get"), ("ub_to_gm", "put")), (False, True)
-    ):
-        mode_kind = "inferred-mode" if infer else "explicit-mode"
+    for (layout, geometry), (route, mode) in product(GEOMETRIES.items(), (("gm_to_ub", "get"), ("ub_to_gm", "put"))):
         yield RunCase(
-            f"{route.replace('_', '-')}/{mode}/{mode_kind}/{layout}",
+            f"{route.replace('_', '-')}/{mode}/{layout}",
             geometry,
-            CopyCase(*geometry[:2], route=route, mode=None if infer else mode),
+            CopyCase(*geometry[:2], route=route, mode=mode),
         )
     geometry = GEOMETRIES["tail-padded-dynamic"]
     for mode in ("get", "put"):

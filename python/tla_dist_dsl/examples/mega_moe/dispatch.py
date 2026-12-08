@@ -23,8 +23,8 @@ from examples.mega_moe.layouts import DispatchLayout
 
 
 @tla.jit
-def peer_count(prefix: tla.Tensor, expert, peer, _layout: DispatchLayout):
-    index = expert * _layout.world + peer
+def pe_count(prefix: tla.Tensor, expert, pe, _layout: DispatchLayout):
+    index = expert * _layout.world + pe
     previous = tla.Int32(0)
     if index > 0:
         previous = prefix[index - 1]
@@ -32,8 +32,8 @@ def peer_count(prefix: tla.Tensor, expert, peer, _layout: DispatchLayout):
 
 
 @tla.jit
-def dispatch_peer(ordinal, rank, _layout: DispatchLayout):
-    peer = (rank + ordinal) % _layout.world
+def dispatch_pe(ordinal, rank, _layout: DispatchLayout):
+    pe = (rank + ordinal) % _layout.world
     if tla.const_expr(0 < _layout.ranks_per_node < _layout.world):
         nodes = _layout.world // _layout.ranks_per_node
         node_offset = ordinal % nodes
@@ -41,13 +41,13 @@ def dispatch_peer(ordinal, rank, _layout: DispatchLayout):
             node_offset = 1 - node_offset
         node = (rank // _layout.ranks_per_node + node_offset) % nodes
         local = (rank % _layout.ranks_per_node + ordinal // nodes) % _layout.ranks_per_node
-        peer = node * _layout.ranks_per_node + local
-    return peer
+        pe = node * _layout.ranks_per_node + local
+    return pe
 
 
 @tla.jit
-def peer_cut(prefix: tla.Tensor, expert, rows, total, minimum, maximum, _layout: DispatchLayout):
-    """以完整轮数和额外 peer 数表示轮询队列的切点。"""
+def pe_cut(prefix: tla.Tensor, expert, rows, total, minimum, maximum, _layout: DispatchLayout):
+    """以完整轮数和额外 PE 数表示轮询队列的切点。"""
     rounds = tla.Int32(0)
     extra = tla.Int32(0)
     if rows >= total:
@@ -61,28 +61,28 @@ def peer_cut(prefix: tla.Tensor, expert, rows, total, minimum, maximum, _layout:
         while low + 1 < high:
             middle = low + (high - low) // 2
             taken = tla.Int32(0)
-            for search_peer in tla.range(0, _layout.world, 1):
-                taken += min(peer_count(prefix, expert, search_peer, _layout), middle)
+            for search_pe in tla.range(0, _layout.world, 1):
+                taken += min(pe_count(prefix, expert, search_pe, _layout), middle)
             if taken <= rows:
                 low = middle
             else:
                 high = middle
         final_taken = tla.Int32(0)
-        for final_peer in tla.range(0, _layout.world, 1):
-            final_taken += min(peer_count(prefix, expert, final_peer, _layout), low)
+        for final_pe in tla.range(0, _layout.world, 1):
+            final_taken += min(pe_count(prefix, expert, final_pe, _layout), low)
         rounds = low
         extra = rows - final_taken
     return rounds, extra
 
 
 @tla.jit
-def regular_peer_prefix(ordinal, br, be, er, ee):
+def regular_pe_prefix(ordinal, br, be, er, ee):
     return ordinal * (er - br) + min(ordinal, ee) - min(ordinal, be)
 
 
 @tla.jit
-def find_regular_peer_ordinal(br, be, er, ee, row, _layout: DispatchLayout):
-    """等额配额直接定位，否则二分查找 peer。"""
+def find_regular_pe_ordinal(br, be, er, ee, row, _layout: DispatchLayout):
+    """等额配额直接定位，否则二分查找 PE。"""
     ordinal = tla.Int32(0)
     if be == ee and er != br:
         ordinal = row // (er - br)
@@ -90,7 +90,7 @@ def find_regular_peer_ordinal(br, be, er, ee, row, _layout: DispatchLayout):
         low, high = tla.Int32(0), tla.Int32(_layout.world)
         while low < high:
             middle = low + (high - low) // 2
-            if regular_peer_prefix(middle + 1, br, be, er, ee) <= row:
+            if regular_pe_prefix(middle + 1, br, be, er, ee) <= row:
                 low = middle + 1
             else:
                 high = middle
@@ -159,7 +159,7 @@ def fetch_dispatch_token(
     slot,
     issued,
     q,
-    peer,
+    pe,
     events: DispatchEvents,
     _layout: DispatchLayout,
 ) -> None:
@@ -183,7 +183,7 @@ def fetch_dispatch_token(
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    tla_dist.remote_copy(record, source, peer=peer)
+    tla_dist.get_nbi(record, source, pe, tla_dist.params.MTERemoteCopyParams())
     set_ring(slot, events.loaded)
     if issued >= _layout.dispatch_buffer_count:
         wait_ring(slot, events.meta_free)
@@ -191,7 +191,7 @@ def fetch_dispatch_token(
         meta_ptr + slot * 8,
         tla.make_layout(tla.make_shape(8), tla.make_stride(1)),
     )
-    meta[0], meta[1], meta[2] = peer, token, q % _layout.topk
+    meta[0], meta[1], meta[2] = pe, token, q % _layout.topk
     set_ring(slot, events.meta_ready)
 
 
@@ -252,21 +252,21 @@ def store_dispatch_token(
 
 
 @tla.jit
-def append_dispatch_segment(segments, index, peer, row, offset, rows):
-    """在标量中追加 peer 段描述，最多六项。"""
+def append_dispatch_segment(segments, index, pe, row, offset, rows):
+    """在标量中追加 PE 段描述，最多六项。"""
     s0, s1, s2, s3, s4, s5 = segments
     if index == 0:
-        s0 = (peer, row, offset, rows)
+        s0 = (pe, row, offset, rows)
     elif index == 1:
-        s1 = (peer, row, offset, rows)
+        s1 = (pe, row, offset, rows)
     elif index == 2:
-        s2 = (peer, row, offset, rows)
+        s2 = (pe, row, offset, rows)
     elif index == 3:
-        s3 = (peer, row, offset, rows)
+        s3 = (pe, row, offset, rows)
     elif index == 4:
-        s4 = (peer, row, offset, rows)
+        s4 = (pe, row, offset, rows)
     else:
-        s5 = (peer, row, offset, rows)
+        s5 = (pe, row, offset, rows)
     return s0, s1, s2, s3, s4, s5
 
 
@@ -286,13 +286,13 @@ def flush_dispatch_route_batch(
     events: DispatchEvents,
     _layout: DispatchLayout,
 ):
-    """每批等待一次索引 DMA，跨 peer 段复用 token ring。"""
+    """每批等待一次索引 DMA，跨 PE 段复用 token ring。"""
     if count > 0:
         tla.set_flag(events.indices_loaded)
         tla.wait_flag(events.indices_loaded)
         for segment in tla.range_constexpr(6):
             if segment < count:
-                peer, dst_row, offset, rows = segments[segment]
+                pe, dst_row, offset, rows = segments[segment]
                 for index in tla.range(0, rows, 1):
                     slot = issued % _layout.dispatch_buffer_count
                     q = indices[offset + index]
@@ -304,7 +304,7 @@ def flush_dispatch_route_batch(
                         slot,
                         issued,
                         q,
-                        peer,
+                        pe,
                         events,
                         _layout,
                     )
@@ -365,11 +365,11 @@ def prefill_dispatch_start(
             end // _layout.world,
             end % _layout.world,
         )
-        ordinal = find_regular_peer_ordinal(br, be, er, ee, owned_begin - begin, _layout)
-        destination = begin + regular_peer_prefix(ordinal, br, be, er, ee)
+        ordinal = find_regular_pe_ordinal(br, be, er, ee, owned_begin - begin, _layout)
+        destination = begin + regular_pe_prefix(ordinal, br, be, er, ee)
     else:
-        br, be = peer_cut(prefix, expert, begin, total, minimum, maximum, _layout)
-        er, ee = peer_cut(prefix, expert, end, total, minimum, maximum, _layout)
+        br, be = pe_cut(prefix, expert, begin, total, minimum, maximum, _layout)
+        er, ee = pe_cut(prefix, expert, end, total, minimum, maximum, _layout)
     return ordinal, destination, regular, br, be, er, ee
 
 
@@ -418,7 +418,7 @@ def dispatch_expert_slice_scratch(
     scratch: tla.Pointer,
     _layout: DispatchLayout,
 ) -> None:
-    """按 peer 配额分配切片，用 2～6 槽 ring 搬运 token。"""
+    """按 PE 配额分配切片，用 2～6 槽 ring 搬运 token。"""
     # UB：路由索引 → token ring → 原子加数 → metadata ring。
 
     route_ptr = tla.recast_ptr(scratch, dtype=tla.Int32)
@@ -471,7 +471,7 @@ def dispatch_expert_slice_scratch(
     )
 
     owned_offset, owned_count = schedule.owned_rows(worker, workers, wave, base + begin, end - begin)
-    # peer 配额仍按完整 slice 的 begin/end 计算，仅裁剪本 worker 的搬运行范围。
+    # PE 配额仍按完整 slice 的 begin/end 计算，仅裁剪本 worker 的搬运行范围。
     owned_begin = begin + owned_offset
     owned_end = owned_begin + owned_count
     rank_begin = expert * _layout.world
@@ -480,20 +480,20 @@ def dispatch_expert_slice_scratch(
     )
 
     issued, pending_row = tla.Int32(0), tla.Int32(-1)
-    # 每批最多六个 peer 段；batch_items 包含对齐 padding。
+    # 每批最多六个 PE 段；batch_items 包含对齐 padding。
     batch_count, batch_items = tla.Int32(0), tla.Int32(0)
     while ordinal < _layout.world and destination < owned_end:
-        peer = ordinal
+        pe = ordinal
         source_begin, source_end = tla.Int32(0), tla.Int32(0)
         if tla.const_expr(_layout.decode):
             source_end = prefix[rank_begin + ordinal] - base - destination
         else:
-            peer = dispatch_peer(ordinal, rank, _layout)
+            pe = dispatch_pe(ordinal, rank, _layout)
             if regular == 1:
                 source_begin = br + (1 if ordinal < be else 0)
                 source_end = er + (1 if ordinal < ee else 0)
             else:
-                count = peer_count(prefix, expert, peer, _layout)
+                count = pe_count(prefix, expert, pe, _layout)
                 source_begin = min(count, br)
                 source_end = min(count, er)
                 if count > br and be > 0:
@@ -530,7 +530,7 @@ def dispatch_expert_slice_scratch(
                 batch_count, batch_items = tla.Int32(0), tla.Int32(0)
             index_src = tla.make_tensor(
                 routes.ptr
-                + (expert * _layout.world + peer).to(tla.Int64) * tla.Int64(_layout.slot_elements)
+                + (expert * _layout.world + pe).to(tla.Int64) * tla.Int64(_layout.slot_elements)
                 + source_first.to(tla.Int64)
                 + consumed.to(tla.Int64),
                 tla.make_layout(
@@ -551,7 +551,7 @@ def dispatch_expert_slice_scratch(
             segments = append_dispatch_segment(
                 segments,
                 batch_count,
-                peer,
+                pe,
                 base + overlap_begin + consumed,
                 batch_items,
                 take,
@@ -633,7 +633,7 @@ def reload_dispatch_prefix(prefix: tla.Tensor, ub_ptr: tla.Pointer, worker, expe
     start = max(0, expert * _layout.world - 1) // 8 * 8
     length = (expert + 1) * _layout.world - start
     ptr = tla.recast_ptr(ub_ptr, dtype=tla.Int32)
-    # 保留全局索引偏移，恢复后仍按 expert×world+peer 访问。
+    # 保留全局索引偏移，恢复后仍按 expert×world+PE 访问。
     dst = tla.make_tensor(
         ptr + start,
         tla.make_layout(

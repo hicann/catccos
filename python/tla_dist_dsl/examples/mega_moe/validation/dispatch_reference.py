@@ -106,7 +106,7 @@ def reference_counts(raw: Any, layout: DispatchLayout) -> tuple[Any, Any]:
     return prefix.to(torch.int32), totals.to(torch.int32)
 
 
-def _peer_order(rank: int, layout: DispatchLayout) -> list[int]:
+def _pe_order(rank: int, layout: DispatchLayout) -> list[int]:
     if not 0 < layout.ranks_per_node < layout.world:
         return [(rank + ordinal) % layout.world for ordinal in range(layout.world)]
     nodes = layout.world // layout.ranks_per_node
@@ -122,7 +122,7 @@ def _peer_order(rank: int, layout: DispatchLayout) -> list[int]:
 
 
 def reference_dispatch(records: list[Any], ids: list[Any], rank: int, layout: DispatchLayout) -> dict[str, Any]:
-    """逐轮轮询 peer 队列，在 slice 内按 peer 合并输出。"""
+    """逐轮轮询 PE 队列，在 slice 内按 PE 合并输出。"""
     import torch
 
     if len(records) != layout.world or len(ids) != layout.world or not 0 <= rank < layout.world:
@@ -161,7 +161,7 @@ def reference_dispatch(records: list[Any], ids: list[Any], rank: int, layout: Di
         : layout.ready_tiles * layout.ready_words,
     ] = 0
     base, groups_left, cumulative = 0, layout.m_groups_per_wave, 0
-    peers = _peer_order(rank, layout)
+    pes = _pe_order(rank, layout)
     for expert in range(layout.experts_per_rank):
         queues = []
         for source in range(layout.world):
@@ -172,15 +172,15 @@ def reference_dispatch(records: list[Any], ids: list[Any], rank: int, layout: Di
             prefix[0, expert * layout.world + source] = cumulative
         if layout.decode:
             stream = []
-            for peer, queue in enumerate(queues):
-                stream.extend((peer, q) for q in queue)
+            for pe, queue in enumerate(queues):
+                stream.extend((pe, q) for q in queue)
         else:
-            # slice 内按 peer 合并，保持轮询配额。
+            # slice 内按 PE 合并，保持轮询配额。
             stream = [
-                (peer, queues[peer][ordinal])
+                (pe, queues[pe][ordinal])
                 for ordinal in range(max(map(len, queues), default=0))
-                for peer in peers
-                if ordinal < len(queues[peer])
+                for pe in pes
+                if ordinal < len(queues[pe])
             ]
         rows = max(0, min(len(stream), layout.max_output - base))
         begin = 0
@@ -192,18 +192,18 @@ def reference_dispatch(records: list[Any], ids: list[Any], rank: int, layout: Di
             grouped = selected
             if not layout.decode:
                 grouped = []
-                for peer in peers:
-                    grouped.extend(item for item in selected if item[0] == peer)
-            for local, (peer, q) in enumerate(grouped, begin):
+                for pe in pes:
+                    grouped.extend(item for item in selected if item[0] == pe)
+            for local, (pe, q) in enumerate(grouped, begin):
                 token, slot = divmod(q, layout.topk)
                 row = base + local
-                data[row] = records[peer][token, : layout.hidden]
-                scales[row] = records[peer][
+                data[row] = records[pe][token, : layout.hidden]
+                scales[row] = records[pe][
                     token,
                     layout.data_bytes : layout.data_bytes + layout.output_scale_bytes,
                 ]
                 meta[row].zero_()
-                meta[row, :3] = torch.tensor([peer, token, slot], dtype=torch.int32)
+                meta[row, :3] = torch.tensor([pe, token, slot], dtype=torch.int32)
             groups_left -= (end - begin + 255) // 256
             begin = end
         for tile in range((rows + 255) // 256):

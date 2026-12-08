@@ -6,13 +6,14 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Frontend contracts for remote_copy routes, transports and event IDs."""
+"""Frontend contracts for device communication operations and their MLIR operands."""
 
 # Native-dependent imports must follow the importorskip check.
 
 from __future__ import annotations
 
 import inspect
+import subprocess
 
 import catccos  # noqa: F401
 import pytest
@@ -20,6 +21,7 @@ import pytest
 pytest.importorskip("catlass._mlir.ir")
 from catccos import tla_dist
 from catccos.tla_dist import _comm
+from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
 from catlass import _tla_type_bridge, tla
 from catlass._mlir import ir as mlir_ir
 from catlass.execution_lowering import TlaLoweringError
@@ -38,6 +40,9 @@ def _tensor(dtype=tla.Float32, space=tla.AddressSpace.gm, layout=tla.arch.RowMaj
     )
 
 
+_NETWORK_PARAMS = {"rdma": tla_dist.params.RDMARemoteCopyParams, "udma": tla_dist.params.UDMARemoteCopyParams}
+
+
 def _ir(
     *,
     dst=None,
@@ -45,47 +50,48 @@ def _ir(
     scratch=True,
     scratch_dtype=tla.Float32,
     scratch_space=tla.AddressSpace.ub,
-    params=None,
-    peer=1,
+    mode="get",
+    params_type=tla_dist.params.MTERemoteCopyParams,
+    pe=1,
     event_id=2,
     in_vector=True,
+    **options,
 ):
+    copy = {"get": tla_dist.get_nbi, "put": tla_dist.put_nbi}[mode]
+
     @tla.kernel
-    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, peer_arg):
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, pe_arg):
+        params = params_type(ub_workspace=workspace if scratch else None, event_id=event_id, **options)
         if in_vector:
             with tla.vector():
-                tla_dist.rma.remote_copy(
-                    dst, src, params, peer=peer_arg, ub_tensor=workspace if scratch else None, event_id=event_id
-                )
+                copy(dst, src, pe_arg, params)
         else:
-            tla_dist.remote_copy(
-                dst, src, params, peer=peer_arg, ub_tensor=workspace if scratch else None, event_id=event_id
-            )
+            copy(dst, src, pe_arg, params)
 
     return kernel.dump_mlir(
         type_args=(
             _tensor() if dst is None else dst,
             _tensor() if src is None else src,
             _tensor(scratch_dtype, scratch_space),
-            tla.Int32(peer) if isinstance(peer, int) else peer,
+            tla.Int32(pe) if isinstance(pe, int) else pe,
         )
     )
 
 
 def _copy_line(text):
-    return next(line for line in text.splitlines() if '"tla_dist.remote_copy"' in line)
+    return next(line for line in text.splitlines() if '"tla_dist.get_nbi"' in line or '"tla_dist.put_nbi"' in line)
 
 
 def test_public_communication_exports():
-    assert {"amo", "collective", "direct", "mem", "rma"} <= set(tla_dist.__all__)
-    for op in (
-        tla_dist.rma.remote_copy,
-        tla_dist.collective.barrier_all,
-        tla_dist.direct.quiet,
-        tla_dist.mem.shmem_ptr,
-    ):
-        assert op.__name__ in tla_dist.__all__
-        assert getattr(tla_dist, op.__name__) is op
+    for module_name in ("amo", "collective", "direct", "mem", "rma"):
+        assert module_name in tla_dist.__all__
+        module = getattr(tla_dist, module_name)
+        for name in module.__all__:
+            assert name in tla_dist.__all__
+            assert getattr(tla_dist, name) is getattr(module, name)
+    for name in ("RemoteCopyParams", "MTERemoteCopyParams", "UDMARemoteCopyParams", "RDMARemoteCopyParams"):
+        assert name in tla_dist.params.__all__
+        assert not hasattr(tla_dist, name)
     assert "arch" in tla_dist.__all__
     assert tla_dist.arch is tla.arch
     assert not hasattr(tla_dist, "comm")
@@ -94,20 +100,17 @@ def test_public_communication_exports():
     assert tla_dist.fp32 is tla.Float32
     assert tla_dist.params.CopyUbToGmParams is tla.params.CopyUbToGmParams
     assert tla_dist.params.AtomicMode is tla.params.AtomicMode
-    assert set(tla_dist.params.CopyTransport) == {"mte", "rdma", "udma", "sdma"}
-    assert set(tla_dist.params.CopyWqePipe) == {"mte3", "s"}
-    signature = inspect.signature(tla_dist.remote_copy)
-    assert signature.parameters["peer"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert signature.parameters["ub_tensor"].default is None
-    assert signature.parameters["event_id"].default is None
+    assert not hasattr(tla_dist, "remote_copy")
+    assert tla_dist.params.CopyParams is tla.params.CopyParams
+    assert tuple(inspect.signature(tla_dist.quiet).parameters) == ("pe", "params", "loc")
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
 @pytest.mark.parametrize("event_id,expected", [(0, 0), (tla.Int32(2), 2), (7, 7)])
 def test_mte_gm_to_gm_uses_explicit_event_id(mode, event_id, expected):
-    text = _ir(params=tla_dist.params.CopyParams(mode=mode), event_id=event_id)
+    text = _ir(mode=mode, event_id=event_id)
     line = _copy_line(text)
-    assert f'mode = "{mode}"' in line
+    assert f'"tla_dist.{mode}_nbi"' in line
     assert 'transport = "mte"' in line
     assert f"event_id = {expected} : i32" in line
     assert "operandSegmentSizes" not in text
@@ -119,8 +122,8 @@ def test_mte_gm_to_gm_uses_explicit_event_id(mode, event_id, expected):
     [
         (tla.AddressSpace.gm, tla.AddressSpace.gm, "get"),
         (tla.AddressSpace.gm, tla.AddressSpace.gm, "put"),
-        (tla.AddressSpace.gm, tla.AddressSpace.ub, None),
-        (tla.AddressSpace.ub, tla.AddressSpace.gm, None),
+        (tla.AddressSpace.gm, tla.AddressSpace.ub, "get"),
+        (tla.AddressSpace.ub, tla.AddressSpace.gm, "put"),
     ],
 )
 def test_remote_copy_rejects_nonunit_column_stride(operand, src_space, dst_space, mode):
@@ -131,7 +134,7 @@ def test_remote_copy_rejects_nonunit_column_stride(operand, src_space, dst_space
         assert _ir(
             src=_tensor(space=src_space, stride=src_stride),
             dst=_tensor(space=dst_space, stride=dst_stride),
-            params=tla_dist.params.CopyParams(mode=mode),
+            mode=mode,
             scratch=gm_to_gm,
             event_id=2 if gm_to_gm else None,
         )
@@ -142,8 +145,8 @@ def test_remote_copy_rejects_nonunit_column_stride(operand, src_space, dst_space
     [
         (tla.AddressSpace.gm, tla.AddressSpace.gm, "get"),
         (tla.AddressSpace.gm, tla.AddressSpace.gm, "put"),
-        (tla.AddressSpace.gm, tla.AddressSpace.ub, None),
-        (tla.AddressSpace.ub, tla.AddressSpace.gm, None),
+        (tla.AddressSpace.gm, tla.AddressSpace.ub, "get"),
+        (tla.AddressSpace.ub, tla.AddressSpace.gm, "put"),
     ],
 )
 def test_remote_copy_accepts_row_padding(src_space, dst_space, mode):
@@ -152,7 +155,7 @@ def test_remote_copy_accepts_row_padding(src_space, dst_space, mode):
         _ir(
             src=_tensor(space=src_space, stride=(32, 1)),
             dst=_tensor(space=dst_space, stride=(40, 1)),
-            params=tla_dist.params.CopyParams(mode=mode),
+            mode=mode,
             scratch=gm_to_gm,
             event_id=2 if gm_to_gm else None,
         )
@@ -165,50 +168,9 @@ def test_remote_copy_accepts_dynamic_rows_with_unit_column_stride():
     text = _ir(
         src=_tensor(stride=(32, 1)).mark_layout_dynamic(),
         dst=_tensor(stride=(40, 1)).mark_layout_dynamic(),
-        params=tla_dist.params.CopyParams(mode="get"),
+        mode="get",
     )
     assert "!tla.stride<?,1>" in _copy_line(text)
-
-
-@pytest.mark.parametrize(
-    "src_space,dst_space,expected",
-    [
-        (tla.AddressSpace.gm, tla.AddressSpace.ub, "get"),
-        (tla.AddressSpace.ub, tla.AddressSpace.gm, "put"),
-    ],
-)
-@pytest.mark.parametrize("params", [None, tla_dist.params.CopyParams(), tla_dist.params.CopyParams(mode=None)])
-def test_mte_routes_select_unspecified_mode(src_space, dst_space, expected, params):
-    text = _ir(
-        src=_tensor(space=src_space),
-        dst=_tensor(space=dst_space),
-        scratch=False,
-        event_id=None,
-        params=params,
-    )
-    line = _copy_line(text)
-    assert f'mode = "{expected}"' in line
-    assert "event_id" not in line
-    assert line.rstrip().endswith(", i32) -> ()")
-    if params is not None:
-        assert params.mode is None
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        None,
-        tla_dist.params.CopyParams(),
-        tla_dist.params.CopyParams(mode=None),
-        tla_dist.params.CopyParams(transport="rdma"),
-        tla_dist.params.CopyParams(transport="sdma"),
-        tla_dist.params.CopyParams(transport="udma"),
-        tla_dist.params.CopyParams(transport="udma", wqe_pipe="s"),
-    ],
-)
-def test_gm_to_gm_requires_explicit_mode(params):
-    with pytest.raises(TlaLoweringError, match="GM -> GM requires an explicit mode"):
-        assert _ir(params=params)
 
 
 @pytest.mark.parametrize(
@@ -216,8 +178,6 @@ def test_gm_to_gm_requires_explicit_mode(params):
     [
         (tla.AddressSpace.gm, tla.AddressSpace.ub, "get"),
         (tla.AddressSpace.ub, tla.AddressSpace.gm, "put"),
-        (tla.AddressSpace.gm, tla.AddressSpace.ub, tla_dist.params.CopyMode.GET),
-        (tla.AddressSpace.ub, tla.AddressSpace.gm, tla_dist.params.CopyMode.PUT),
     ],
 )
 def test_mte_routes_accept_matching_explicit_mode(src_space, dst_space, requested):
@@ -226,10 +186,10 @@ def test_mte_routes_accept_matching_explicit_mode(src_space, dst_space, requeste
         dst=_tensor(space=dst_space),
         scratch=False,
         event_id=None,
-        params=tla_dist.params.CopyParams(mode=requested),
+        mode=requested,
     )
     line = _copy_line(text)
-    assert f'mode = "{tla_dist.params.CopyMode(requested).value}"' in line
+    assert f'"tla_dist.{requested}_nbi"' in line
     assert "event_id" not in line
     assert line.rstrip().endswith(", i32) -> ()")
 
@@ -237,8 +197,8 @@ def test_mte_routes_accept_matching_explicit_mode(src_space, dst_space, requeste
 @pytest.mark.parametrize(
     "src_space,dst_space,requested,message",
     [
-        (tla.AddressSpace.gm, tla.AddressSpace.ub, "put", "GM -> UB requires mode='get'"),
-        (tla.AddressSpace.ub, tla.AddressSpace.gm, "get", "UB -> GM requires mode='put'"),
+        (tla.AddressSpace.gm, tla.AddressSpace.ub, "put", "GM -> UB requires get_nbi"),
+        (tla.AddressSpace.ub, tla.AddressSpace.gm, "get", "UB -> GM requires put_nbi"),
     ],
 )
 def test_mte_routes_reject_conflicting_explicit_mode(src_space, dst_space, requested, message):
@@ -248,74 +208,61 @@ def test_mte_routes_reject_conflicting_explicit_mode(src_space, dst_space, reque
             dst=_tensor(space=dst_space),
             scratch=False,
             event_id=None,
-            params=tla_dist.params.CopyParams(mode=requested),
+            mode=requested,
         )
 
 
-@pytest.mark.parametrize("transport", ["rdma", "sdma", "udma"])
+@pytest.mark.parametrize("transport", ["rdma", "udma"])
 def test_non_mte_frontend_accepts_byte_workspace(transport):
-    line = _copy_line(_ir(params=tla_dist.params.CopyParams(mode="get", transport=transport), scratch_dtype=tla.UInt8))
+    line = _copy_line(_ir(params_type=_NETWORK_PARAMS[transport], scratch_dtype=tla.UInt8))
     assert "event_id = 2 : i32" in line
     assert f'transport = "{transport}"' in line
     assert "!tla.ptr<ui8, ub" in line
-    if transport == "udma":
-        assert 'wqe_pipe = "mte3"' in line
-
-
-def test_udma_scalar_submission_uses_no_workspace_or_event_id():
-    line = _copy_line(
-        _ir(scratch=False, event_id=None, params=tla_dist.params.CopyParams(mode="get", transport="udma", wqe_pipe="s"))
-    )
-    assert 'wqe_pipe = "s"' in line
-    assert "event_id" not in line
 
 
 @pytest.mark.parametrize("scratch,event_id", [(False, None), (False, 2), (True, None)])
 def test_gm_to_gm_requires_scratch_and_event_id(scratch, event_id):
     with pytest.raises(TlaLoweringError, match="requires both"):
-        assert _ir(params=tla_dist.params.CopyParams(mode="get"), scratch=scratch, event_id=event_id)
+        assert _ir(mode="get", scratch=scratch, event_id=event_id)
 
 
 @pytest.mark.parametrize("event_id", [-1, 8])
 def test_event_id_requires_valid_range(event_id):
     with pytest.raises(TlaLoweringError, match="event_id must be in range 0..7"):
-        assert _ir(params=tla_dist.params.CopyParams(mode="get"), event_id=event_id)
+        assert _ir(mode="get", event_id=event_id)
 
 
 @pytest.mark.parametrize("event_id", [2.0, tla.Float32(2), True, "2"])
 def test_event_id_rejects_nonintegers(event_id):
     with pytest.raises(TlaLoweringError, match="event_id must be a compile-time integer"):
-        assert _ir(params=tla_dist.params.CopyParams(mode="get"), event_id=event_id)
+        assert _ir(mode="get", event_id=event_id)
 
 
-@pytest.mark.parametrize("operation", ["remote_copy", "quiet"])
+@pytest.mark.parametrize("operation", ["get_nbi", "quiet"])
 def test_event_id_rejects_runtime_integer(operation):
     @tla.kernel
     def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, event_id: tla.Int32):
-        params = tla_dist.params.CopyParams(mode="get", transport="rdma")
+        params = tla_dist.params.RDMARemoteCopyParams(ub_workspace=workspace, event_id=event_id)
         with tla.vector():
-            if tla.const_expr(operation == "remote_copy"):
-                tla_dist.remote_copy(dst, src, params, peer=1, ub_tensor=workspace, event_id=event_id)
+            if tla.const_expr(operation == "get_nbi"):
+                tla_dist.get_nbi(dst, src, 1, params)
             else:
-                tla_dist.quiet(params, peer=1, ub_tensor=workspace, event_id=event_id)
+                tla_dist.quiet(1, params)
 
     with pytest.raises(TlaLoweringError, match="event_id must be a compile-time integer"):
         kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(0)))
 
 
-@pytest.mark.parametrize("transport", ["mte", "udma"])
 @pytest.mark.parametrize("scratch,event_id", [(True, None), (False, 0)])
-def test_routes_without_workspace_reject_extra_arguments(transport, scratch, event_id):
-    kwargs = {"dst": _tensor(space=tla.AddressSpace.ub)} if transport == "mte" else {}
-    params = tla_dist.params.CopyParams(mode="get", transport=transport, wqe_pipe="s" if transport == "udma" else None)
+def test_routes_without_workspace_reject_extra_arguments(scratch, event_id):
     with pytest.raises(TlaLoweringError, match="does not accept"):
-        assert _ir(params=params, scratch=scratch, event_id=event_id, **kwargs)
+        _ir(dst=_tensor(space=tla.AddressSpace.ub), scratch=scratch, event_id=event_id)
 
 
-@pytest.mark.parametrize("transport", ["rdma", "udma", "sdma"])
+@pytest.mark.parametrize("transport", ["rdma", "udma"])
 def test_non_mte_rejects_gm_to_ub(transport):
     with pytest.raises(TlaLoweringError, match="only supported for MTE"):
-        assert _ir(dst=_tensor(space=tla.AddressSpace.ub), params=tla_dist.params.CopyParams(transport=transport))
+        assert _ir(dst=_tensor(space=tla.AddressSpace.ub), params_type=_NETWORK_PARAMS[transport])
 
 
 @pytest.mark.parametrize(
@@ -326,20 +273,18 @@ def test_non_mte_rejects_gm_to_ub(transport):
         ({"scratch_space": tla.AddressSpace.gm}, "scratch tensor in UB"),
         ({"scratch_dtype": tla.Float16}, "identical src/UB"),
         ({"src": _tensor(space=tla.AddressSpace.ub), "dst": _tensor(space=tla.AddressSpace.ub)}, "requires GM"),
-        ({"peer": tla.Float32(1.0)}, "integer communication operand"),
+        ({"pe": tla.Float32(1.0)}, "integer communication operand"),
     ],
 )
 def test_invalid_operands_are_rejected(kwargs, message):
     with pytest.raises(TlaLoweringError, match=message):
-        assert _ir(params=tla_dist.params.CopyParams(mode="get"), **kwargs)
+        assert _ir(**kwargs)
 
 
 @pytest.mark.parametrize("dtype", [tla.Float16, tla.Int8, tla.Int16])
 def test_unsupported_data_types_are_rejected(dtype):
     with pytest.raises(TlaLoweringError, match="only bf16, f32, i32 and ui32"):
-        assert _ir(
-            params=tla_dist.params.CopyParams(mode="get"), src=_tensor(dtype), dst=_tensor(dtype), scratch_dtype=dtype
-        )
+        assert _ir(mode="get", src=_tensor(dtype), dst=_tensor(dtype), scratch_dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Int32, tla.UInt32])
@@ -353,35 +298,30 @@ def test_typed_remote_copy_routes(dtype, route):
         scratch=route == "gm_to_gm",
         event_id=2 if route == "gm_to_gm" else None,
         scratch_dtype=dtype,
-        params=tla_dist.params.CopyParams(mode="put" if route == "put" else "get"),
+        mode="put" if route == "put" else "get",
     )
-    assert '"tla_dist.remote_copy"' in text
+    direction = "put" if route == "put" else "get"
+    assert f'"tla_dist.{direction}_nbi"' in text
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
-@pytest.mark.parametrize("transport,pipe", [("mte", None), ("udma", "mte3"), ("udma", "s"), ("rdma", None)])
-def test_non_atomic_bf16_gm_to_gm(mode, transport, pipe):
+@pytest.mark.parametrize("transport", ["mte", "udma", "rdma"])
+def test_non_atomic_bf16_gm_to_gm(mode, transport):
     tensor = _tensor(tla.BFloat16)
     copy = _copy_line(
         _ir(
-            params=tla_dist.params.CopyParams(mode=mode, transport=transport, wqe_pipe=pipe),
+            mode=mode,
+            params_type=_NETWORK_PARAMS.get(transport, tla_dist.params.MTERemoteCopyParams),
             dst=tensor,
             src=tensor,
-            scratch=pipe != "s",
             scratch_dtype=tla.BFloat16 if transport == "mte" else tla.Float32,
-            event_id=None if pipe == "s" else 2,
         )
     )
     assert copy.count("!tla.ptr<bf16, gm") == 2
-    assert f'mode = "{mode}"' in copy
+    assert f'"tla_dist.{mode}_nbi"' in copy
     assert f'transport = "{transport}"' in copy
     assert "atomic_add" not in copy
-    if pipe is not None:
-        assert f'wqe_pipe = "{pipe}"' in copy
-    if pipe == "s":
-        assert ", ub," not in copy and "event_id" not in copy
-    else:
-        assert ("!tla.ptr<bf16, ub" if transport == "mte" else "!tla.ptr<f32, ub") in copy
+    assert ("!tla.ptr<bf16, ub" if transport == "mte" else "!tla.ptr<f32, ub") in copy
 
 
 @pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Float32, tla.Int32, tla.UInt32])
@@ -391,13 +331,14 @@ def test_compact_put(dtype):
         dst=_tensor(dtype),
         scratch=False,
         event_id=None,
-        params=tla_dist.params.CopyParams(compact=True),
+        mode="put",
+        compact=True,
     )
     assert "compact" in _copy_line(text)
 
 
 def test_compact_rejects_other_routes():
-    error = pytest.raises(TlaLoweringError, _ir, params=tla_dist.params.CopyParams(mode="get", compact=True))
+    error = pytest.raises(TlaLoweringError, _ir, mode="get", compact=True)
     assert error.match("compact requires UB -> GM")
 
 
@@ -409,16 +350,15 @@ def test_non_fp32_atomic_add_is_not_enabled_by_copy_extension(dtype):
         src=_tensor(dtype),
         dst=_tensor(dtype),
         scratch_dtype=dtype,
-        params=tla_dist.params.CopyParams(mode="get", atomic_mode=tla.params.AtomicMode.ADD),
+        mode="get",
+        atomic_mode=tla.params.AtomicMode.ADD,
     )
     assert error.match("atomic ADD currently requires f32")
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
 def test_mte_atomic_add(mode):
-    assert "atomic_add" in _copy_line(
-        _ir(params=tla_dist.params.CopyParams(mode=mode, atomic_mode=tla.params.AtomicMode.ADD))
-    )
+    assert "atomic_add" in _copy_line(_ir(mode=mode, atomic_mode=tla.params.AtomicMode.ADD))
 
 
 def test_atomic_add_requires_gm_destination():
@@ -427,32 +367,29 @@ def test_atomic_add_requires_gm_destination():
             dst=_tensor(space=tla.AddressSpace.ub),
             scratch=False,
             event_id=None,
-            params=tla_dist.params.CopyParams(atomic_mode=tla.params.AtomicMode.ADD),
+            atomic_mode=tla.params.AtomicMode.ADD,
         )
 
 
 @pytest.mark.parametrize(
-    "params,message",
+    "options,message",
     [
-        (tla.params.CopyUbToGmParams(), "requires tla_dist.params.CopyParams"),
-        (tla_dist.params.CopyParams(mode="bad"), "mode must be"),
-        (tla_dist.params.CopyParams(transport="bad"), "transport must be"),
-        (tla_dist.params.CopyParams(atomic_mode="add"), "atomic_mode must be"),
-        (tla_dist.params.CopyParams(wqe_pipe="s"), "only supported for UDMA"),
-        (tla_dist.params.CopyParams(transport="udma", wqe_pipe="bad"), "wqe_pipe must be"),
-        (tla_dist.params.CopyParams(transport="rdma", atomic_mode=tla.params.AtomicMode.ADD), "only supported for MTE"),
-        (tla_dist.params.CopyParams(compact=1), "compact must be a bool"),
-        (tla_dist.params.CopyParams(compact=True, transport="rdma"), "only supported for MTE"),
-        (tla_dist.params.CopyParams(compact=True, atomic_mode=tla.params.AtomicMode.ADD), "does not support atomic"),
+        ({"atomic_mode": "add"}, "atomic_mode must be"),
+        (
+            {"params_type": tla_dist.params.UDMARemoteCopyParams, "atomic_mode": tla.params.AtomicMode.ADD},
+            "only supported for MTE",
+        ),
+        ({"compact": 1}, "compact must be a bool"),
+        ({"compact": True, "atomic_mode": tla.params.AtomicMode.ADD}, "does not support atomic"),
     ],
 )
-def test_invalid_params_are_rejected(params, message):
+def test_invalid_params_are_rejected(options, message):
     with pytest.raises(TlaLoweringError, match=message):
-        assert _ir(params=params)
+        _ir(**options)
 
 
 @pytest.mark.parametrize(
-    "peer,cast",
+    "pe,cast",
     [
         (tla.Int16(1), "arith.extsi"),
         (tla.UInt16(1), "arith.extui"),
@@ -462,8 +399,8 @@ def test_invalid_params_are_rejected(params, message):
         (tla.UInt32(1), "builtin.unrealized_conversion_cast"),
     ],
 )
-def test_peer_is_normalized_to_i32(peer, cast):
-    text = _ir(params=tla_dist.params.CopyParams(mode="get"), peer=peer)
+def test_pe_is_normalized_to_i32(pe, cast):
+    text = _ir(mode="get", pe=pe)
     if cast:
         assert cast in text
     assert ", i32," in _copy_line(text)
@@ -481,7 +418,7 @@ def test_integer_ssa_is_normalized_to_signless_i32(signedness, source_width):
             function = mlir_ir.Operation.create(
                 "func.func",
                 attributes={
-                    "sym_name": mlir_ir.StringAttr.get("normalize_peer"),
+                    "sym_name": mlir_ir.StringAttr.get("normalize_pe"),
                     "function_type": mlir_ir.TypeAttr.get(mlir_ir.FunctionType.get([source_type], [result_type])),
                 },
                 regions=1,
@@ -528,14 +465,10 @@ def test_barrier_all_requires_vector():
 @pytest.mark.parametrize("transport", ["rdma", "udma"])
 def test_quiet_frontend(transport):
     @tla.kernel
-    def kernel(workspace: tla.Tensor, peer: tla.Int32):
+    def kernel(workspace: tla.Tensor, pe: tla.Int32):
         with tla.vector():
-            if tla.const_expr(transport == "rdma"):
-                tla_dist.quiet(
-                    tla_dist.params.CopyParams(transport=transport), peer=peer, ub_tensor=workspace, event_id=2
-                )
-            else:
-                tla_dist.quiet(tla_dist.params.CopyParams(transport=transport), peer=peer)
+            params = _NETWORK_PARAMS[transport](ub_workspace=workspace, event_id=2)
+            tla_dist.quiet(pe, params)
 
     text = kernel.dump_mlir(type_args=(_tensor(space=tla.AddressSpace.ub), tla.Int32(1)))
     line = next(line for line in text.splitlines() if '"tla_dist.quiet"' in line)
@@ -544,14 +477,14 @@ def test_quiet_frontend(transport):
     assert tla_dist.quiet.__name__ in tla_dist.__all__
 
 
-@pytest.mark.parametrize("transport", ["mte", "sdma", "invalid"])
-def test_quiet_rejects_other_transports(transport):
+@pytest.mark.parametrize("params", [tla_dist.params.MTERemoteCopyParams(), tla_dist.params.RemoteCopyParams(), None])
+def test_quiet_rejects_other_transports(params):
     @tla.kernel
-    def kernel(peer: tla.Int32):
+    def kernel(pe: tla.Int32):
         with tla.vector():
-            tla_dist.quiet(tla_dist.params.CopyParams(transport=transport), peer=peer)
+            tla_dist.quiet(pe, params)
 
-    with pytest.raises(TlaLoweringError, match="rdma or udma"):
+    with pytest.raises(TlaLoweringError, match="requires UDMARemoteCopyParams or RDMARemoteCopyParams"):
         kernel.dump_mlir(type_args=(tla.Int32(1),))
 
 
@@ -560,8 +493,6 @@ def test_quiet_rejects_other_transports(transport):
     [
         ("rdma", False, 0, "requires both"),
         ("rdma", True, None, "requires both"),
-        ("udma", True, None, "does not accept"),
-        ("udma", False, 0, "does not accept"),
         ("rdma", True, -1, "event_id must be in range 0..7"),
         ("rdma", True, 8, "event_id must be in range 0..7"),
         ("rdma", True, True, "event_id must be a compile-time integer"),
@@ -569,52 +500,24 @@ def test_quiet_rejects_other_transports(transport):
 )
 def test_quiet_checks_resources(transport, scratch, event_id, message):
     @tla.kernel
-    def kernel(workspace: tla.Tensor, peer: tla.Int32):
+    def kernel(workspace: tla.Tensor, pe: tla.Int32):
         with tla.vector():
-            tla_dist.quiet(
-                tla_dist.params.CopyParams(transport=transport),
-                peer=peer,
-                ub_tensor=workspace if scratch else None,
-                event_id=event_id,
-            )
+            params = _NETWORK_PARAMS[transport](ub_workspace=workspace if scratch else None, event_id=event_id)
+            tla_dist.quiet(pe, params)
 
     with pytest.raises(TlaLoweringError, match=message):
         kernel.dump_mlir(type_args=(_tensor(space=tla.AddressSpace.ub), tla.Int32(1)))
-
-
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_mte_ignores_qp_idx(dynamic):
-    @tla.kernel
-    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, peer: tla.Int32, qp: tla.Int32):
-        with tla.vector():
-            params = tla_dist.params.CopyParams(mode="get", transport="mte", qp_idx=qp + 1 if dynamic else 1)
-            tla_dist.remote_copy(dst, src, params, peer=peer, ub_tensor=workspace, event_id=0)
-
-    text = kernel.dump_mlir(
-        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(1), tla.Int32(0))
-    )
-    copy = _copy_line(text)
-    qp_operand = copy.split("(", 1)[1].split(")", 1)[0].split(",")[3].strip()
-    definition = next(line for line in text.splitlines() if line.strip().startswith(qp_operand + " ="))
-    assert "0 : i32" in definition
 
 
 @pytest.mark.parametrize("transport", ["rdma", "udma"])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_copy_and_quiet_select_the_same_qp(transport, dynamic):
     @tla.kernel
-    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, peer: tla.Int32, qp: tla.Int32):
-        scratch = workspace if transport == "rdma" else None
-        event_id = 0 if transport == "rdma" else None
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, pe: tla.Int32, qp: tla.Int32):
         with tla.vector():
-            params = tla_dist.params.CopyParams(
-                mode="get",
-                transport=transport,
-                qp_idx=qp + 1 if dynamic else 1,
-                wqe_pipe="s" if transport == "udma" else None,
-            )
-            tla_dist.remote_copy(dst, src, params, peer=peer, ub_tensor=scratch, event_id=event_id)
-            tla_dist.quiet(params, peer=peer, ub_tensor=scratch, event_id=event_id)
+            params = _NETWORK_PARAMS[transport](qp_idx=qp + 1 if dynamic else 1, ub_workspace=workspace, event_id=0)
+            tla_dist.get_nbi(dst, src, pe, params)
+            tla_dist.quiet(pe, params)
 
     text = kernel.dump_mlir(
         type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(1), tla.Int32(0))
@@ -632,17 +535,220 @@ def test_copy_and_quiet_select_the_same_qp(transport, dynamic):
             assert "1 : i32" in definition
 
 
-def test_quiet_uses_only_transport_and_qp():
-    @tla.kernel
-    def kernel(peer: tla.Int32):
-        with tla.vector():
-            params = tla_dist.params.CopyParams(
-                transport="udma",
-                qp_idx=1,
-                mode=None,
-                atomic_mode=tla_dist.params.AtomicMode.ADD,
-                wqe_pipe="unused",
-            )
-            tla_dist.quiet(params, peer=peer)
+@pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize(
+    "params_type,transport",
+    [
+        (tla_dist.params.MTERemoteCopyParams, "mte"),
+        (tla_dist.params.UDMARemoteCopyParams, "udma"),
+        (tla_dist.params.RDMARemoteCopyParams, "rdma"),
+    ],
+)
+def test_nbi_selects_direction_and_transport(direction, params_type, transport):
+    copy = getattr(tla_dist, direction + "_nbi")
 
-    assert '"tla_dist.quiet"' in kernel.dump_mlir(type_args=(tla.Int32(1),))
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, buf: tla.Tensor, pe: tla.Int32, qp: tla.Int32):
+        with tla.vector():
+            if tla.const_expr(transport == "mte"):
+                params = params_type(ub_workspace=buf, event_id=2)
+            else:
+                params = params_type(qp_idx=qp, ub_workspace=buf, event_id=2)
+            copy(dst, src, pe=pe, params=params)
+
+    ir = kernel.dump_mlir(
+        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(1), tla.Int32(0))
+    )
+    line = _copy_line(ir)
+    assert f'"tla_dist.{direction}_nbi"' in line
+    assert "mode =" not in line
+    assert "wqe_pipe" not in line
+    assert f'transport = "{transport}"' in line
+    assert "event_id = 2 : i32" in line
+    if transport != "mte":
+        assert "%arg4" in line
+
+
+@pytest.mark.parametrize("params", [tla_dist.params.RemoteCopyParams(), tla.params.CopyUbToGmParams()])
+def test_nbi_requires_transport_specific_params(params):
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            tla_dist.put_nbi(dst, src, 0, params)
+
+    with pytest.raises(TlaLoweringError, match="requires MTERemoteCopyParams"):
+        kernel.dump_mlir(type_args=(_tensor(), _tensor()))
+
+
+def test_nbi_mte_compact_put_without_workspace():
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            tla_dist.put_nbi(dst, src, 1, tla_dist.params.MTERemoteCopyParams(compact=True))
+
+    line = _copy_line(kernel.dump_mlir(type_args=(_tensor(), _tensor(space=tla.AddressSpace.ub))))
+    assert "compact" in line
+    assert "event_id" not in line
+
+
+def test_nbi_udma_requires_mte3_workspace():
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            tla_dist.get_nbi(dst, src, 1, tla_dist.params.UDMARemoteCopyParams())
+
+    with pytest.raises(TlaLoweringError, match="requires both a UB scratch tensor and event_id"):
+        kernel.dump_mlir(type_args=(_tensor(), _tensor()))
+
+
+def test_collective_team_and_world_routes():
+    @tla.kernel
+    def kernel(team: tla.Int32):
+        with tla.vector():
+            tla_dist.sync()
+            tla_dist.sync("mte", team)
+            tla_dist.sync_all("rdma")
+            tla_dist.barrier(team)
+            tla_dist.barrier("rdma", team)
+            tla_dist.barrier_all()
+
+    ir = kernel.dump_mlir(type_args=(tla.Int32(1),))
+    for op, attr in (
+        ("sync_all", ""),
+        ("sync", "mte"),
+        ("sync_all", "rdma"),
+        ("barrier", ""),
+        ("barrier", "rdma"),
+        ("barrier_all", ""),
+    ):
+        assert any(
+            f'"tla_dist.{op}"' in line and (f'transport = "{attr}"' in line if attr else "transport" not in line)
+            for line in ir.splitlines()
+        )
+
+
+def test_explicit_mte_barrier_rejected():
+    @tla.kernel
+    def kernel():
+        with tla.vector():
+            tla_dist.barrier_all("mte")
+
+    with pytest.raises(TlaLoweringError, match="requires transport"):
+        kernel.dump_mlir(type_args=())
+
+
+@pytest.mark.parametrize(
+    "dtype", [tla.Int8, tla.UInt8, tla.Int16, tla.UInt16, tla.Int32, tla.UInt32, tla.Int64, tla.UInt64, tla.Float32]
+)
+def test_wait_uses_tensor_element_type(tmp_path, dtype):
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.wait(signal_var=word, signal_val=1)
+            tla_dist.wait_op(signal_var=word, signal_op=tla_dist.CMP_GT, signal_val=1)
+
+    ir = kernel.dump_mlir(type_args=(_tensor(dtype),))
+    assert '"tla_dist.wait"' in ir and '"tla_dist.wait_op"' in ir
+    compiler = resolve_tla_dist_compile()
+    if compiler is None:
+        pytest.skip("build TlaDistCompile to check typed wait lowering")
+    source = tmp_path / "wait.mlir"
+    source.write_text(ir)
+    result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    suffix = "float" if dtype is tla.Float32 else dtype.__name__.lower()
+    assert f"call @tla_dist_wait_{suffix}(" in result.stdout
+    assert f"call @tla_dist_wait_op_{suffix}(" in result.stdout
+
+
+def test_signal_result_and_errors():
+    @tla.kernel
+    def kernel(word: tla.Tensor, out: tla.Tensor, pe: tla.Int32):
+        with tla.vector():
+            tla_dist.signal_op(signal_var=word, signal_val=7, signal_op=tla_dist.SIGNAL_SET, pe=pe)
+            out[0, 0] = tla_dist.signal_wait(signal_var=word, signal_op=tla_dist.ComparisonType.CMP_GE, signal_val=3)
+
+    args = (_tensor(tla.Int32), _tensor(tla.Int32), tla.Int32(1))
+    ir = kernel.dump_mlir(type_args=args)
+    assert '"tla_dist.signal_op"' in ir
+    assert any('"tla_dist.signal_wait"' in line and line.endswith(" -> i32") for line in ir.splitlines())
+    with pytest.raises(TlaLoweringError, match="Int32 signal"):
+        kernel.dump_mlir(type_args=(_tensor(tla.UInt32), *args[1:]))
+    with pytest.raises(TlaLoweringError, match="GM tensor"):
+        kernel.dump_mlir(type_args=(_tensor(tla.Int32, tla.AddressSpace.ub), *args[1:]))
+
+
+def _assert_constant_operand(ir, op, index, value, dtype):
+    call = next(line for line in ir.splitlines() if f'"tla_dist.{op}"(' in line)
+    operands = call.split("(", 1)[1].split(")", 1)[0].split(", ")
+    definition = f"{operands[index]} = arith.constant {value} : {dtype}"
+    assert definition in (line.strip() for line in ir.splitlines())
+
+
+@pytest.mark.parametrize("op,code", [(tla_dist.SignalOp.SIGNAL_SET, 0), (tla_dist.SignalOp.SIGNAL_ADD, 1)])
+def test_signal_op_code(op, code):
+    @tla.kernel
+    def kernel(word: tla.Tensor, pe: tla.Int32):
+        with tla.vector():
+            tla_dist.signal_op(word, 7, op, pe)
+
+    ir = kernel.dump_mlir(type_args=(_tensor(tla.Int32), tla.Int32(2)))
+    _assert_constant_operand(ir, "signal_op", 2, code, "i32")
+
+
+@pytest.mark.parametrize("op", ["SET", 0, tla_dist.CMP_EQ])
+def test_signal_op_requires_signal_enum(op):
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.signal_op(word, 7, op, 0)
+
+    with pytest.raises(TlaLoweringError, match="signal_op must be a SignalOp member"):
+        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
+
+
+def test_wait_requires_tensor():
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.wait(word.ptr, 1)
+
+    with pytest.raises(TlaCoreAPIError, match="expected tensor"):
+        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
+
+
+@pytest.mark.parametrize("cmp", ["EQ", 0, tla_dist.SIGNAL_SET])
+def test_signal_wait_requires_comparison_enum(cmp):
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.signal_wait(word, cmp, 7)
+
+    with pytest.raises(TlaLoweringError, match="signal_op must be a ComparisonType member"):
+        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
+
+
+@pytest.mark.parametrize(
+    "name,code", [("CMP_EQ", 0), ("CMP_NE", 1), ("CMP_GT", 2), ("CMP_GE", 3), ("CMP_LT", 4), ("CMP_LE", 5)]
+)
+def test_comparison_code(name, code):
+    cmp = getattr(tla_dist, name)
+    assert cmp is tla_dist.ComparisonType[name]
+
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.wait_op(word, cmp, 7)
+
+    ir = kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
+    _assert_constant_operand(ir, "wait_op", 1, code, "i32")
+
+
+def test_wait_uint64_preserves_high_bit():
+    @tla.kernel
+    def kernel(word: tla.Tensor):
+        with tla.vector():
+            tla_dist.wait_op(word, tla_dist.CMP_LE, 0xFFFFFFFFFFFFFFFF)
+
+    ir = kernel.dump_mlir(type_args=(_tensor(tla.UInt64),))
+    _assert_constant_operand(ir, "wait_op", 2, -1, "i64")

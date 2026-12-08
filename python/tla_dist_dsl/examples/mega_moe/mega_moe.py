@@ -192,7 +192,7 @@ def mega_moe(
                 "base",
             )
         if tla.const_expr(_layout.decode):
-            # A peer can consume our counts immediately. Pack and any reset of
+            # A PE can consume our counts immediately. Pack and any reset of
             # the symmetric Combine receive rows must finish before publication.
             protocol.sync_aiv(all_aiv)
         if job < config.extra_jobs:
@@ -337,7 +337,7 @@ def mega_moe(
                 workers,
                 _layout,
             )
-        # 等所有 AIV 完成导出，再逐 peer 握手；握手结束时再次本地同步。
+        # 等所有 AIV 完成导出，再逐 PE 握手；握手结束时再次本地同步。
         protocol.sync_aiv(all_aiv)
         protocol.rank_handshake(
             rank_sync,

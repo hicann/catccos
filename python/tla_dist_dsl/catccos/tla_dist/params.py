@@ -11,73 +11,40 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any
 
 from catlass import params as _params
 from catlass.core_api import IndexLike
 from catlass.params import AtomicMode
+from catlass.tla.typing import Tensor
 
 
-class CopyMode(str, Enum):
-    PUT = "put"
-    GET = "get"
-
-
-class CopyTransport(str, Enum):
-    MTE = "mte"
-    RDMA = "rdma"
-    UDMA = "udma"
-    SDMA = "sdma"
-
-
-class CopyWqePipe(str, Enum):
-    MTE3 = "mte3"
-    S = "s"
+class RemoteCopyParams:
+    """Base type for the transport-specific get_nbi and put_nbi parameters."""
 
 
 @dataclass
-class CopyParams(_params.CopyParams):
-    """Parameters for ``tla_dist.remote_copy`` and ``tla_dist.quiet``.
-
-    GET reads peer ``src`` into local ``dst``; PUT writes local ``src`` to
-    peer ``dst``. GM->GM requires an explicit mode. ``mode=None`` leaves
-    the mode unspecified, selecting GET for GM->UB and PUT for UB->GM.
-    An explicit mode must match the GM<->UB route.
-    RDMA/UDMA GM->GM requests complete through quiet. The compile-time
-    ``event_id`` is passed separately to ``remote_copy`` and ``quiet``.
-    ``compact`` selects byte-packed UB rows for MTE UB->GM PUT. Normal mode
-    uses 32-byte-padded UB rows; compact row strides have element granularity.
-    """
-
-    mode: CopyMode | None = None
+class MTERemoteCopyParams(RemoteCopyParams):
     atomic_mode: AtomicMode = AtomicMode.NONE
-    transport: CopyTransport = CopyTransport.MTE
-    wqe_pipe: CopyWqePipe | None = None
-    # Runtime DSL integers are supported for RDMA/UDMA; MTE ignores this field.
-    qp_idx: IndexLike = 0
     compact: bool = False
+    ub_workspace: Tensor | None = None
+    event_id: int | None = None
 
-    def _validate(self) -> None:
-        if not isinstance(self.compact, bool):
-            raise TypeError("CopyParams.compact must be a bool")
-        if self.compact and self.transport != CopyTransport.MTE:
-            raise ValueError("compact copy is only supported for MTE")
-        if self.compact and self.atomic_mode != AtomicMode.NONE:
-            raise ValueError("compact copy does not support atomic ADD")
-        if self.mode is not None and self.mode not in (CopyMode.PUT, CopyMode.GET):
-            raise ValueError("CopyParams.mode must be None, 'put', or 'get'")
-        if self.transport not in tuple(CopyTransport):
-            raise ValueError("CopyParams.transport must be 'mte', 'rdma', 'udma', or 'sdma'")
-        if self.atomic_mode not in (AtomicMode.NONE, AtomicMode.ADD):
-            raise ValueError("CopyParams.atomic_mode must be AtomicMode.NONE or AtomicMode.ADD")
-        if self.wqe_pipe is not None:
-            if self.transport != CopyTransport.UDMA:
-                raise ValueError("CopyParams.wqe_pipe is only supported for UDMA")
-            if self.wqe_pipe not in tuple(CopyWqePipe):
-                raise ValueError("CopyParams.wqe_pipe must be 'mte3' or 's'")
-        if self.atomic_mode == AtomicMode.ADD and self.transport != CopyTransport.MTE:
-            raise ValueError("atomic ADD is only supported for MTE")
+
+@dataclass
+class UDMARemoteCopyParams(RemoteCopyParams):
+    atomic_mode: AtomicMode = AtomicMode.NONE
+    qp_idx: IndexLike = 0
+    ub_workspace: Tensor | None = None
+    event_id: int | None = None
+
+
+@dataclass
+class RDMARemoteCopyParams(RemoteCopyParams):
+    atomic_mode: AtomicMode = AtomicMode.NONE
+    qp_idx: IndexLike = 0
+    ub_workspace: Tensor | None = None
+    event_id: int | None = None
 
 
 def __getattr__(name: str) -> Any:
@@ -88,4 +55,10 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(dir(_params)))
 
 
-__all__ = ["AtomicMode", "CopyMode", "CopyParams", "CopyTransport", "CopyWqePipe"]
+__all__ = [
+    "AtomicMode",
+    "MTERemoteCopyParams",
+    "RDMARemoteCopyParams",
+    "RemoteCopyParams",
+    "UDMARemoteCopyParams",
+]

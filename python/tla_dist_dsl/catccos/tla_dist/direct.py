@@ -10,52 +10,161 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
+
 from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
+from catlass.base_dsl.typing import Float32, Int32, as_numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
 
 from ._comm import _as_integer_value, _build_scratch_operands, _event_id_attr
-from .params import CopyParams, CopyTransport
+from .params import RDMARemoteCopyParams, UDMARemoteCopyParams
 
-__all__ = ["quiet"]
+
+class ComparisonType(IntEnum):
+    """Comparison codes from ACLSHMEM's aclshmem_cmp_op_type_t."""
+
+    CMP_EQ = 0
+    CMP_NE = 1
+    CMP_GT = 2
+    CMP_GE = 3
+    CMP_LT = 4
+    CMP_LE = 5
+
+
+CMP_EQ = ComparisonType.CMP_EQ
+CMP_NE = ComparisonType.CMP_NE
+CMP_GT = ComparisonType.CMP_GT
+CMP_GE = ComparisonType.CMP_GE
+CMP_LT = ComparisonType.CMP_LT
+CMP_LE = ComparisonType.CMP_LE
+
+
+class SignalOp(IntEnum):
+    """Signal update codes from ACLSHMEM's aclshmem_signal_op_type_t."""
+
+    SIGNAL_SET = 0
+    SIGNAL_ADD = 1
+
+
+SIGNAL_SET = SignalOp.SIGNAL_SET
+SIGNAL_ADD = SignalOp.SIGNAL_ADD
+
+__all__ = [
+    "ComparisonType",
+    *ComparisonType.__members__,
+    "SignalOp",
+    *SignalOp.__members__,
+    "quiet",
+    "signal_op",
+    "signal_wait",
+    "wait",
+    "wait_op",
+]
 
 
 @dsl_user_op
 def quiet(
-    params: CopyParams,
+    pe: IndexLike,
+    params: UDMARemoteCopyParams | RDMARemoteCopyParams,
     *,
-    peer: IndexLike,
-    ub_tensor: Tensor | None = None,
-    event_id: int | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> None:
-    """Wait for earlier GET/PUT requests to peer on params.transport and params.qp_idx.
+    """Wait for outstanding requests to pe on params.qp_idx.
 
-    RDMA requires UB scratch and a compile-time event_id in 0..7. The compiler
-    reserves the ID in all synchronization directions used by the backend.
-    UDMA quiet accepts neither scratch nor event_id.
+    RDMA uses params.ub_workspace and params.event_id. UDMA quiet only needs
+    the queue index, so the same parameters can be reused after submission.
     """
     name = "tla_dist.quiet"
     _core._require_frontend_state(name)
     _runtime._require_enclosing_region(name, "vector")
-    if not isinstance(params, CopyParams):
-        raise TlaLoweringError(f"{name} requires tla_dist.params.CopyParams")
-    transport = params.transport
-    if transport not in (CopyTransport.RDMA, CopyTransport.UDMA):
-        raise TlaLoweringError(f"{name} requires rdma or udma transport")
-    transport = CopyTransport(transport)
-    operands = [_as_integer_value(peer, 32, loc=loc), _as_integer_value(params.qp_idx, 32, loc=loc)]
-    operands.extend(_build_scratch_operands(name, transport == CopyTransport.RDMA, ub_tensor, event_id))
-    attributes = {"transport": mlir_ir.StringAttr.get(transport.value)}
-    if event_id is not None:
-        attributes["event_id"] = _event_id_attr(name, event_id)
+    if not isinstance(params, (UDMARemoteCopyParams, RDMARemoteCopyParams)):
+        raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams or RDMARemoteCopyParams")
+    operands = [_as_integer_value(pe, 32, loc=loc), _as_integer_value(params.qp_idx, 32, loc=loc)]
+    rdma = isinstance(params, RDMARemoteCopyParams)
+    attributes = {"transport": mlir_ir.StringAttr.get("rdma" if rdma else "udma")}
+    if rdma:
+        operands.extend(_build_scratch_operands(name, True, params.ub_workspace, params.event_id))
+        attributes["event_id"] = _event_id_attr(name, params.event_id)
     mlir_ir.Operation.create(
         name,
         operands=operands,
         attributes=attributes,
         loc=loc,
     )
+
+
+def _comparison_code(signal_op, loc):
+    signal_op = _core._resolve_bound_value(signal_op)
+    if not isinstance(signal_op, ComparisonType):
+        raise TlaLoweringError(f"signal_op must be a ComparisonType member such as tla_dist.CMP_EQ, got {signal_op!r}")
+    return _as_integer_value(signal_op.value, 32, loc=loc)
+
+
+def _signal_code(signal_op, loc):
+    signal_op = _core._resolve_bound_value(signal_op)
+    if not isinstance(signal_op, SignalOp):
+        raise TlaLoweringError(f"signal_op must be a SignalOp member such as tla_dist.SIGNAL_SET, got {signal_op!r}")
+    return _as_integer_value(signal_op.value, 32, loc=loc)
+
+
+def _build_signal_wait_operands(name, signal_var, signal_val, loc):
+    """Return the GM view's first-element address and the update or comparison value as MLIR operands."""
+    _core._require_frontend_state(name)
+    _runtime._require_enclosing_region(name, "vector")
+    if _runtime._has_enclosing_region("vec.func"):
+        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
+    _core._require_category(name, "signal_var", signal_var, "tensor", 0)
+    ptr = _core._emit_tensor_ptr_with_coord(_core._as_value(signal_var), loc=loc)
+    if ptr.memspace != _core.AddressSpace.gm:
+        raise TlaLoweringError(f"{name} requires a GM tensor")
+    dtype = ptr.dtype
+    if name.startswith("tla_dist.signal") and dtype is not Int32:
+        raise TlaLoweringError(f"{name} requires an Int32 signal word")
+    if dtype is Float32:
+        scalar = as_numeric(_core._resolve_bound_value(signal_val)).to(Float32, loc=loc).ir_value(loc=loc)
+    elif mlir_ir.IntegerType.isinstance(ptr.pointee) and dtype.width in (8, 16, 32, 64):
+        scalar = _as_integer_value(signal_val, dtype.width, loc=loc)
+    else:
+        raise TlaLoweringError(f"{name} requires an integer or Float32 word")
+    return ptr.value, scalar
+
+
+@dsl_user_op
+def signal_op(signal_var: Tensor, signal_val: IndexLike, signal_op: SignalOp, pe: IndexLike, *, loc=None) -> None:
+    """Apply SIGNAL_SET or SIGNAL_ADD to the first Int32 element of signal_var on pe."""
+    name = "tla_dist.signal_op"
+    ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
+    operands = [ptr, scalar, _signal_code(signal_op, loc), _as_integer_value(pe, 32, loc=loc)]
+    mlir_ir.Operation.create(name, operands=operands, loc=loc)
+
+
+@dsl_user_op
+def signal_wait(signal_var: Tensor, signal_op: ComparisonType, signal_val: IndexLike, *, loc=None) -> Int32:
+    """Compare the first local Int32 element of signal_var with signal_val using signal_op and return the observed value."""
+    name = "tla_dist.signal_wait"
+    ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
+    op = mlir_ir.Operation.create(
+        name, operands=[ptr, _comparison_code(signal_op, loc), scalar], results=[scalar.type], loc=loc
+    )
+    return Int32(op.results[0])
+
+
+@dsl_user_op
+def wait_op(signal_var: Tensor, signal_op: ComparisonType, signal_val, *, loc=None) -> None:
+    """Wait until the first element of signal_var satisfies the comparison with signal_val."""
+    name = "tla_dist.wait_op"
+    ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
+    mlir_ir.Operation.create(name, operands=[ptr, _comparison_code(signal_op, loc), scalar], loc=loc)
+
+
+@dsl_user_op
+def wait(signal_var: Tensor, signal_val, *, loc=None) -> None:
+    """Wait until the first local integer or Float32 element differs from signal_val."""
+    name = "tla_dist.wait"
+    ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
+    mlir_ir.Operation.create(name, operands=[ptr, scalar], loc=loc)

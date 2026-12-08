@@ -181,12 +181,12 @@ def run(args, layout):
                 )
                 # 传输单独逐位检查，裁剪掉的槽必须保持零，额外三行保留哨兵。
                 expected = initial["expanded"].clone()
-                for peer in all_actual:
-                    rows = sum(reference.downstream.expert_rows_from_prefix(peer["prefix"], layout))
+                for pe_result in all_actual:
+                    rows = sum(reference.downstream.expert_rows_from_prefix(pe_result["prefix"], layout))
                     for row in range(rows):
-                        dest, token, slot = peer["metadata"][row, :3].tolist()
+                        dest, token, slot = pe_result["metadata"][row, :3].tolist()
                         if dest == rank:
-                            expected[token * layout.dispatch.topk + slot] = peer["gmm2_output"][row]
+                            expected[token * layout.dispatch.topk + slot] = pe_result["gmm2_output"][row]
                 if not torch.equal(actual["expanded"], expected):
                     raise AssertionError("Combine PUT mismatch")
                 reference.check_end_to_end_output(actual["output"][: layout.tokens], expected_output)

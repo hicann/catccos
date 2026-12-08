@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Standalone UDMA remote_copy/quiet E2E tests; launch with torchrun."""
+"""Standalone UDMA get_nbi/put_nbi/quiet E2E tests; launch with torchrun."""
 
 # Stage failures are gathered and raised on every rank before continuing.
 # ruff: noqa: BLE001
@@ -16,7 +16,6 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -37,7 +36,6 @@ class RemoteCase:
     rows: int
     columns: int
     mode: str
-    wqe_pipe: str = "mte3"
     mixed_kernel: bool = False
 
 
@@ -62,46 +60,27 @@ def make_control(offset: tla.Constexpr[bool] = False):
 
 
 @tla.jit
-def submit_remote(
-    dst,
-    src,
-    peer,
-    scratch,
-    event_id: tla.Constexpr[int],
-    case: tla.Constexpr[RemoteCase],
-    mode: tla.Constexpr[str],
-):
-    params = tla_dist.params.CopyParams(mode=mode, transport="udma", wqe_pipe=case.wqe_pipe)
-    if tla.const_expr(case.wqe_pipe == "s"):
-        tla_dist.remote_copy(dst, src, params, peer=peer)
+def submit_remote(dst, src, pe, params, mode: tla.Constexpr[str]):
+    if tla.const_expr(mode == "get"):
+        tla_dist.get_nbi(dst, src, pe, params)
     else:
-        tla_dist.remote_copy(dst, src, params, peer=peer, ub_tensor=scratch, event_id=event_id)
+        tla_dist.put_nbi(dst, src, pe, params)
 
 
 @tla.jit
-def submit_batch(
-    dst,
-    src,
-    peer,
-    control,
-    event_id: tla.Constexpr[int],
-    iteration,
-    case: tla.Constexpr[MultiSubmitRemoteCase],
-):
+def submit_batch(dst, src, pe, params, iteration, case: tla.Constexpr[MultiSubmitRemoteCase]):
     shape = tla.make_shape(case.rows, case.columns)
     for index in tla.range(case.count):
         coord = tla.make_coord(iteration * case.count + index, 0)
         source = tla.tile_view(src, shape, coord)
         target = tla.tile_view(dst, shape, coord)
-        submit_remote(target, source, peer, control, event_id, case, case.mode)
+        submit_remote(target, source, pe, params, case.mode)
 
 
 @tla.kernel
-def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]):
-    event_id = 0
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
+    control = make_control()
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     shape = tla.make_shape(case.rows, case.columns)
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
@@ -111,54 +90,40 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            submit_remote(target, source, peer, control, event_id, case, case.mode)
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            submit_remote(target, source, pe, params, case.mode)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
 @tla.kernel
-def multi_qp(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]):
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+def multi_qp(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
+    control = make_control()
     with tla.cube():
         tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
         qp = tla.arch.sub_block_idx()
-        params = tla_dist.params.CopyParams(
-            mode=case.mode,
-            transport="udma",
-            qp_idx=qp,
-            wqe_pipe=case.wqe_pipe,
-        )
+        params = tla_dist.params.UDMARemoteCopyParams(qp_idx=qp, ub_workspace=control, event_id=0)
         shape = tla.make_shape(case.rows, case.columns)
         source = tla.tile_view(src, shape, tla.make_coord(qp, 0))
         target = tla.tile_view(dst, shape, tla.make_coord(qp, 0))
         tla_dist.barrier_all()
-        tla_dist.remote_copy(
-            target,
-            source,
-            params,
-            peer=peer,
-            ub_tensor=control,
-            event_id=0 if case.wqe_pipe == "mte3" else None,
-        )
-        tla_dist.quiet(params, peer=peer)
+        submit_remote(target, source, pe, params, case.mode)
+        tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
 @tla.kernel
-def remote_copy_ub_offset(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]):
+def remote_copy_ub_offset(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
     control = make_control(True)
-    event_id = 0
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     shape = tla.make_shape(case.rows, case.columns)
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            submit_remote(target, source, peer, control, event_id, case, case.mode)
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            submit_remote(target, source, pe, params, case.mode)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
@@ -179,12 +144,10 @@ def observe_batch(dst, observed, local, load, store, iteration, case: tla.Conste
 
 @tla.kernel
 def quiet_observe(
-    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[MultiSubmitRemoteCase]
+    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[MultiSubmitRemoteCase]
 ):
-    event_id = 0
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+    control = make_control()
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     padded = ((case.columns + 7) // 8) * 8
     local_ptr = tla.allocate(case.rows * padded, tla.Float32, tla.AddressSpace.ub, 32)
     local = tla.make_tensor(
@@ -203,8 +166,8 @@ def quiet_observe(
         tla_dist.barrier_all()
         for iteration in tla.range(case.rounds):
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-                submit_batch(dst, src, peer, control, event_id, iteration, case)
-                tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+                submit_batch(dst, src, pe, params, iteration, case)
+                tla_dist.quiet(pe, params)
                 if tla.const_expr(case.mode == "get"):
                     observe_batch(dst, observed, local, load, store, iteration, case)
             # PUT receivers read only after every sender has completed its quiet.
@@ -217,12 +180,10 @@ def quiet_observe(
 
 @tla.kernel
 def get_then_put(
-    dst: tla.Tensor, src: tla.Tensor, temporary: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]
+    dst: tla.Tensor, src: tla.Tensor, temporary: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]
 ):
-    event_id = 0
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+    control = make_control()
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     shape = tla.make_shape(case.rows, case.columns)
     coord = tla.make_coord(0, 0)
     source = tla.tile_view(src, shape, coord)
@@ -231,19 +192,17 @@ def get_then_put(
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            submit_remote(tmp, source, peer, control, event_id, case, "get")
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
-            submit_remote(target, tmp, peer, control, event_id, case, "put")
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            tla_dist.get_nbi(tmp, source, pe, params)
+            tla_dist.quiet(pe, params)
+            tla_dist.put_nbi(target, tmp, pe, params)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
 @tla.kernel
-def mixed_get_put(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]):
-    event_id = 0
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+def mixed_get_put(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
+    control = make_control()
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     shape = tla.make_shape(case.rows, case.columns)
     get_coord = tla.make_coord(0, 0)
     put_coord = tla.make_coord(1, 0)
@@ -254,18 +213,16 @@ def mixed_get_put(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.C
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            submit_remote(get_dst, get_src, peer, control, event_id, case, "get")
-            submit_remote(put_dst, put_src, peer, control, event_id, case, "put")
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            tla_dist.get_nbi(get_dst, get_src, pe, params)
+            tla_dist.put_nbi(put_dst, put_src, pe, params)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
 @tla.kernel
-def empty_copy(
-    dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, empty_rows: tla.Int32, case: tla.Constexpr[RemoteCase]
-):
+def empty_copy(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, empty_rows: tla.Int32, case: tla.Constexpr[RemoteCase]):
     control = make_control()
-    event_id = 0
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     layout = tla.make_layout(
         tla.make_shape(case.rows, case.columns),
         tla.make_stride(case.columns, 1),
@@ -277,25 +234,25 @@ def empty_copy(
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            submit_remote(target, source, peer, control, event_id, case, "get")
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            tla_dist.get_nbi(target, source, pe, params)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
 @tla.kernel
-def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]):
+def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
     control = make_control()
-    event_id = 0
+    params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     shape = tla.make_shape(case.rows, case.columns)
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
         tla_dist.barrier_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
-            submit_remote(target, source, peer, control, event_id, case, "get")
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
-            tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
+            tla_dist.quiet(pe, params)
+            tla_dist.get_nbi(target, source, pe, params)
+            tla_dist.quiet(pe, params)
+            tla_dist.quiet(pe, params)
         tla_dist.barrier_all()
 
 
@@ -314,7 +271,7 @@ def _run(runtime, allocate, test):
     rows, columns = case.rows, case.columns
     total_rows = test.total_rows
     prefix = 1 if test.offset else 0
-    peer = (runtime.rank + 1) % runtime.world_size
+    pe = (runtime.rank + 1) % runtime.world_size
     previous = (runtime.rank - 1) % runtime.world_size
     error = None
     observed, temporary = None, None
@@ -334,7 +291,7 @@ def _run(runtime, allocate, test):
             temporary = allocate((total_rows, test.dst_stride))
             temporary.fill_(SENTINEL)
             args.append(_tensor(runtime, temporary, test.dynamic))
-        args.append(runtime.dsl.Int32(peer))
+        args.append(runtime.dsl.Int32(pe))
         if test.kernel is empty_copy:
             args.append(runtime.dsl.Int32(0))
         args.append(case)
@@ -346,20 +303,20 @@ def _run(runtime, allocate, test):
 
     expected = runtime.torch.full((total_rows, test.dst_stride), SENTINEL)
     if test.kernel is mixed_get_put:
-        expected[:rows, :columns] = _source(runtime, peer, total_rows, columns)[:rows]
+        expected[:rows, :columns] = _source(runtime, pe, total_rows, columns)[:rows]
         expected[rows:, :columns] = _source(runtime, previous, total_rows, columns)[rows:]
     elif test.kernel is get_then_put:
-        # The peer sends our own data back after completing its GET.
+        # The PE sends our own data back after completing its GET.
         expected[:, :columns] = values
     elif test.kernel is not empty_copy:
-        source_rank = peer if case.mode == "get" else previous
+        source_rank = pe if case.mode == "get" else previous
         expected[:, :columns] = _source(runtime, source_rank, total_rows, columns)
     runtime.assert_equal(destination, expected)
     if observed is not None:
         runtime.assert_equal(observed, expected)
     if temporary is not None:
         expected_tmp = runtime.torch.full((total_rows, test.dst_stride), SENTINEL)
-        expected_tmp[:, :columns] = _source(runtime, peer, total_rows, columns)
+        expected_tmp[:, :columns] = _source(runtime, pe, total_rows, columns)
         runtime.assert_equal(temporary, expected_tmp)
     expected_source = runtime.torch.full((total_rows + prefix, test.src_stride), SENTINEL)
     expected_source[prefix:, :columns] = values
@@ -512,31 +469,28 @@ class RunCase:
 
 
 def iter_cases():
-    for pipe, mode in product(("mte3", "s"), ("get", "put")):
-        yield RunCase(f"multi-qp/{pipe}/{mode}", multi_qp, RemoteCase(8, 16, mode, pipe, mixed_kernel=True), 16, 16)
-    # Four submission paths share one contiguous layout and pure AIV kernel.
-    for pipe, mode in product(("mte3", "s"), ("get", "put")):
-        yield RunCase(f"basic/{pipe}/{mode}", remote_copy, RemoteCase(8, 16, mode, pipe), 16, 16)
+    for mode in ("get", "put"):
+        yield RunCase(f"multi-qp/mte3/{mode}", multi_qp, RemoteCase(8, 16, mode, mixed_kernel=True), 16, 16)
+    for mode in ("get", "put"):
+        yield RunCase(f"basic/mte3/{mode}", copy_kernel, RemoteCase(8, 16, mode), 16, 16)
     # Layout handling is shared by the submission paths.
     for name in ("tail-padded-static", "tail-padded-dynamic"):
         rows, columns, src_stride, dst_stride, dynamic = GEOMETRIES[name]
-        yield RunCase(f"layout/{name}", remote_copy, RemoteCase(rows, columns, "get"), src_stride, dst_stride, dynamic)
-    for pipe in ("mte3", "s"):
-        yield RunCase(f"mixed-aiv/{pipe}/get", remote_copy, RemoteCase(8, 16, "get", pipe, mixed_kernel=True), 16, 16)
+        yield RunCase(f"layout/{name}", copy_kernel, RemoteCase(rows, columns, "get"), src_stride, dst_stride, dynamic)
+    yield RunCase("mixed-aiv/mte3/get", copy_kernel, RemoteCase(8, 16, "get", mixed_kernel=True), 16, 16)
     # Two submissions per quiet, three rounds, with GM storage offsets.
-    for pipe, mode in product(("mte3", "s"), ("get", "put")):
+    for mode in ("get", "put"):
         yield RunCase(
-            f"batch-one-quiet/{pipe}/{mode}",
+            f"batch-one-quiet/mte3/{mode}",
             quiet_observe,
-            MultiSubmitRemoteCase(8, 13, mode, pipe),
+            MultiSubmitRemoteCase(8, 13, mode),
             16,
             20,
             dynamic=True,
             offset=True,
         )
-    for pipe in ("mte3", "s"):
-        yield RunCase(f"ordering/{pipe}/mixed", mixed_get_put, RemoteCase(5, 13, "get", pipe), 24, 32, dynamic=True)
-        yield RunCase(f"ordering/{pipe}/dependency", get_then_put, RemoteCase(5, 13, "get", pipe), 24, 32, dynamic=True)
+    yield RunCase("ordering/mte3/mixed", mixed_get_put, RemoteCase(5, 13, "get"), 24, 32, dynamic=True)
+    yield RunCase("ordering/mte3/dependency", get_then_put, RemoteCase(5, 13, "get"), 24, 32, dynamic=True)
     yield RunCase("boundary/ub-offset", remote_copy_ub_offset, RemoteCase(8, 16, "get"), 16, 16)
     yield RunCase("boundary/empty", empty_copy, RemoteCase(8, 16, "get"), 16, 16)
     yield RunCase("boundary/repeated-quiet", repeated_quiet, RemoteCase(8, 16, "get"), 16, 16)

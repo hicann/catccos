@@ -74,7 +74,7 @@ def test_remote_copy_pairs_each_buffer_with_its_event_id_and_completion_flag(exa
         for block in blocks(lowered.module.operation):
             operations = [op.operation for op in block.operations]
             for position, operation in enumerate(operations):
-                if operation.name != "tla_dist.remote_copy":
+                if operation.name != "tla_dist.get_nbi":
                     continue
                 slot = mlir_ir.IntegerAttr(operation.attributes["event_id"]).value
                 assert slot in (0, 1)

@@ -12,7 +12,7 @@
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 256>>
 module {
-  tla.func @flag_reservations(%dst: !gm, %src: !gm, %peer: i32) {
+  tla.func @flag_reservations(%dst: !gm, %src: !gm, %pe: i32) {
     %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 256>
     %scratch = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 256>, !gm -> !ub
     %forward = tla.flag "forward_auto" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>} -> !tla.flag
@@ -23,9 +23,9 @@ module {
       tla.wait_flag %forward : !tla.flag
       tla.set_flag %reverse : !tla.flag
       tla.wait_flag %reverse : !tla.flag
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 3 : i32, mode = "get", transport = "mte"} : !gm, !gm, i32, i32, !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 0 : i32, mode = "get", transport = "mte"} : !gm, !gm, i32, i32, !ub
-      tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 1 : i32, mode = "get", transport = "mte"} : !gm, !gm, i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 3 : i32, transport = "mte"} : !gm, !gm, i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 0 : i32, transport = "mte"} : !gm, !gm, i32, i32, !ub
+      tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 1 : i32, transport = "mte"} : !gm, !gm, i32, i32, !ub
     }) : () -> ()
     tla.return
   }

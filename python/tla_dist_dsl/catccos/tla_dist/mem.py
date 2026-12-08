@@ -24,7 +24,7 @@ __all__ = ["shmem_ptr"]
 
 
 @dsl_user_op
-def shmem_ptr(ptr: Pointer, peer: IndexLike, *, loc: mlir_ir.Location | None = None) -> Pointer:
+def shmem_ptr(ptr: Pointer, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> Pointer:
     """Translate a symmetric GM pointer into a GM pointer on a world PE.
 
     Call in the scalar body of ``tla.vector()``. The caller supplies a valid PE
@@ -41,6 +41,6 @@ def shmem_ptr(ptr: Pointer, peer: IndexLike, *, loc: mlir_ir.Location | None = N
     source = _core._coerce_pointer_arg(ptr)
     if source.memspace != _core.AddressSpace.gm:
         raise TlaLoweringError(f"{name} requires a symmetric GM pointer")
-    pe = _as_integer_value(peer, 32, loc=loc)
-    op = mlir_ir.Operation.create(name, operands=[source.value, pe], results=[source.value.type], loc=loc)
+    pe_value = _as_integer_value(pe, 32, loc=loc)
+    op = mlir_ir.Operation.create(name, operands=[source.value, pe_value], results=[source.value.type], loc=loc)
     return _core._Pointer(op.results[0])

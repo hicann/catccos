@@ -17,41 +17,86 @@ bitcode, compiler/launch adapter, and SHMEM host lifecycle.
 The device communication functions below are available under `catccos.tla_dist`
 both in their respective modules and directly at the package level.
 
-- `rma.remote_copy(dst, src, params=None, *, peer, ub_tensor=None, event_id=None)`:
-  asynchronously copy matching RowMajor tensors. MTE supports BF16, FP32, Int32 and UInt32. GET resolves `src` on
-  the peer; PUT resolves `dst` on the peer. Source and destination column
-  strides must be provably 1; row padding, dynamic shapes and dynamic row
-  strides are supported. Dynamic column strides that cannot be proven to be
-  1 are rejected during device lowering. MTE supports GM→GM and GM↔UB;
-  GM→GM requires an explicit `CopyParams(mode="get")` or `CopyParams(mode="put")`.
-  For GM↔UB, `mode` may be omitted (`None`): GM→UB selects GET and UB→GM
-  selects PUT. Explicit GET/PUT values that conflict with a GM↔UB route raise
-  an error. Atomic ADD requires FP32, MTE, and a GM destination.
-  `compact=True` selects byte-packed UB rows for MTE UB→GM PUT and cannot
-  be combined with atomic ADD.
-  `CopyParams` adds `mode`, `transport`, `atomic_mode`, `compact`, the UDMA-only
-  `wqe_pipe`, and `qp_idx` to upstream compute parameters. `qp_idx` defaults
-  to 0 and selects the RDMA/UDMA queue. It accepts a constant or runtime DSL
-  integer; MTE ignores it.
-- `collective.barrier_all()`: synchronize participating ranks and AIVs.
-- `direct.quiet(params, *, peer, ub_tensor=None, event_id=None)`: wait for earlier
-  RDMA/UDMA GET/PUT requests to the peer on `params.transport` and
-  `params.qp_idx`. `params` must be a `CopyParams` object; only these two
-  fields are used. `mode`, `atomic_mode`, and `wqe_pipe` do not affect the wait.
-  RDMA requires UB scratch and a compile-time integer `event_id`; UDMA accepts neither.
-- `mem.shmem_ptr(ptr, peer)`: translate a pointer into the local SHMEM symmetric
+The `pe` argument identifies the target processing element by rank. It accepts
+a Python integer or an integer computed in the kernel, such as
+`(rank + 1) % world_size`. Device calls receive the rank as an `i32`.
+
+- `rma.get_nbi(dst, src, pe, params)` reads `src` on PE `pe` into local `dst`.
+  `rma.put_nbi(dst, src, pe, params)` writes local `src` to `dst` on PE `pe`.
+  The frontend emits `tla_dist.get_nbi` for reads and `tla_dist.put_nbi` for writes.
+  Source and destination tensors must have matching dtypes and RowMajor layout
+  with unit column stride. Row padding and dynamic row strides are supported.
+  Choose one of the three `RemoteCopyParams` subclasses exported by
+  `tla_dist.params`. Their `ub_workspace` and `event_id` follow the route table below.
+  * `MTERemoteCopyParams(atomic_mode=NONE, compact=False, ub_workspace=None, event_id=None)`
+    supports BF16, FP32, Int32 and UInt32. For GM→GM, both directions use UB
+    staging. For GM→UB use GET, and for UB→GM use PUT. FP32 copies into GM
+    support ADD. Compact UB→GM PUT uses byte-packed rows and requires NONE.
+  * `UDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None)`
+    uses the 256-byte UB workspace to build a work queue entry for each GET or PUT.
+    MTE3 copies the entry to the send queue using the supplied event ID. UDMA
+    then transfers the data between the local and remote GM buffers.
+  * `RDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None)`
+    posts GM→GM requests and requires a 128-byte UB workspace and event ID.
+    Both network transports support runtime queue indices and require `AtomicMode.NONE`.
+- `collective.sync(transport="auto", team=None)` waits for team participation.
+  Pass a live SHMEM team handle returned by team creation. A PE rank identifies
+  an individual process and can numerically coincide with a different team handle.
+  Explicit RDMA team collectives treat `ACLSHMEM_TEAM_INVALID` (-1) as a no-op
+  and trap on an out-of-range handle or an empty local team slot.
+  Omit the team for WORLD, or use `sync_all(transport="auto")`. In auto mode,
+  ACLSHMEM synchronizes the local AIVs and checks direct MTE reachability to
+  every other team member. With full direct reachability it uses the MTE
+  collective. Otherwise AIV block 0 exchanges signals using each PE's MTE
+  or RDMA route and the local AIVs rendezvous again. Use explicit `mte` for a
+  directly connected team or `rdma` for the RDMA team signal exchange.
+  Pending copies require their own completion wait before their data is consumed.
+- `collective.barrier(transport="auto", team=None)` first synchronizes the
+  local AIVs. AIV block 0 executes ACLSHMEM quiet, including a local
+  `PIPE_ALL` barrier and completion waits for reachable backends, before
+  the team performs auto sync. For RDMA this quiet covers QP 0. An explicit
+  `rdma` barrier drains all RDMA QPs to other team members before the signal
+  exchange. `barrier_all(transport="auto")` uses WORLD. Both team APIs accept
+  the team handle as their sole positional argument. UDMA provides per-PE
+  and per-QP quiet. The collective transports are `auto`, `rdma`, and
+  (for sync only) `mte`.
+- `direct.signal_op(signal_var, signal_val, signal_op, pe)` updates a symmetric Int32 GM word
+  on the PE. For `signal_op`, pass `tla_dist.SignalOp.SIGNAL_SET` to write the value or
+  `tla_dist.SignalOp.SIGNAL_ADD` to add it. Both enum members are also exported
+  as `tla_dist.SIGNAL_SET` and `tla_dist.SIGNAL_ADD`. The backend determines
+  which operations it supports.
+  `direct.signal_wait(signal_var, signal_op, signal_val)` waits on a local Int32 word and
+  returns the observed Int32.
+- `direct.wait_op(signal_var, signal_op, signal_val)` and `direct.wait(signal_var, signal_val)` wait on a
+  local GM word (signed/unsigned 8-, 16-, 32-, 64-bit integer or Float32).
+  All four signal and wait operations take a GM Tensor and address the first
+  element of its view. To select another word, pass a tile view starting at
+  that word, e.g. `tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, i))`.
+  For `signal_wait` and `wait_op`, pass a `tla_dist.ComparisonType` member as `signal_op`.
+  The six members are `CMP_EQ`, `CMP_NE`, `CMP_GT`, `CMP_GE`, `CMP_LT` and
+  `CMP_LE`, also available directly as in `tla_dist.signal_wait(word, tla_dist.CMP_EQ, 7)`.
+  `wait(signal_var, signal_val)` returns when the first element differs from `signal_val`. Call the signaling and collective APIs in the scalar body of
+  `tla.vector()`. RDMA collectives and signal updates can use the UB scratch
+  and event ID configured in ACLSHMEM. Keep those resources separate from
+  live kernel buffers and events when the backend uses them.
+- `direct.quiet(pe, params)` waits for outstanding transfers to `pe` on
+  `params.qp_idx`. Pass the same `UDMARemoteCopyParams` or `RDMARemoteCopyParams`
+  used for GET or PUT, or construct parameters for the same transport and queue. RDMA quiet uses the workspace and event ID in the
+  parameters. UDMA quiet uses only the queue index.
+
+- `mem.shmem_ptr(ptr, pe)`: translate a pointer into the local SHMEM symmetric
   device heap to the corresponding GM pointer on a world PE. The result
   retains the input pointer's pointee dtype and declared byte alignment, and
   can back a tensor view.
-  To write one Int32 to a peer while bypassing DCache, use
-  `tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(dst, peer), value)`.
+  To write one Int32 to a PE while bypassing DCache, use
+  `tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(dst, pe), value)`.
   The translated address must be 4-byte aligned after any pointer arithmetic.
   Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
-  accessible peer mapping and arrange synchronization for subsequent accesses.
+  accessible PE mapping and arrange synchronization for subsequent accesses.
 
 RDMA and UDMA support BF16 and FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected
-SHMEM build configuration. SDMA device compilation reports `device lowering is not implemented`.
+SHMEM build configuration.
 
 RDMA/UDMA split large contiguous segments into NBI requests. RDMA requests
 contain at most `UINT32_MAX / sizeof(T)` whole elements,
@@ -66,11 +111,11 @@ the caller waits for all submitted chunks through `quiet`.
 | MTE GM↔UB | None | None |
 | RDMA GM→GM / quiet, XSCALE | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR |
 | RDMA GM→GM / quiet, HNS_1825 | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
-| UDMA GM→GM, `wqe_pipe="mte3"` (default) | 256 B WQE workspace | SCALAR→MTE3, MTE3→SCALAR |
-| UDMA GM→GM, `wqe_pipe="s"`; UDMA quiet | None | None |
+| UDMA GM→GM (MTE3 submission) | 256 B WQE workspace | SCALAR→MTE3, MTE3→SCALAR |
+| UDMA quiet | None | None |
 
 `event_id` is a compile-time integer in `[0, 8)`. Supply it together with UB
-scratch on routes that require them; omit both on the other routes. Control
+scratch for GM→GM copies and RDMA quiet. MTE GM↔UB copies omit both. Control
 workspaces may use UInt8. RDMA/UDMA lowering checks the scratch tile's 32 B
 alignment and contiguous capacity; the caller manages its lifetime.
 
@@ -93,17 +138,15 @@ All communication operations require a `tla.vector()` region. For example:
 ```python
 copy_done = tla.flag("copy_done", tla.pipes.MTE3, tla.pipes.MTE2)
 with tla.vector():
-    tla_dist.remote_copy(
-        dst, src,
-        tla_dist.params.CopyParams(mode="get", transport="mte",
-                                   atomic_mode=tla_dist.params.AtomicMode.ADD),
-        peer=peer, ub_tensor=scratch, event_id=0,
+    params = tla_dist.params.MTERemoteCopyParams(
+        atomic_mode=tla_dist.params.AtomicMode.ADD, ub_workspace=scratch, event_id=0
     )
+    tla_dist.get_nbi(dst, src, pe, params)
     tla.set_flag(copy_done)
     tla.wait_flag(copy_done)
 ```
 
-Returning from `remote_copy` does not imply completion. The caller arranges
+`get_nbi` and `put_nbi` submit transfers asynchronously. The caller arranges
 completion waits, scratch reuse, remote readiness and cross-rank visibility.
 The MTE GM→GM helper only synchronizes its internal MTE2→MTE3 staging edge;
 it does not allocate another event for the reverse direction or wait for
@@ -181,8 +224,8 @@ HNS_1825. HNS_1825's effective `ACLSHMEMI_HNS_1825_PI_ON_CHIP=0` or `=1`
 is also read from the device commands and applied to both AIV and mixed-AIV
 helpers. Invalid or inconsistent configuration causes a configuration error.
 
-When SHMEM has `ACLSHMEM_RDMA_SUPPORT=OFF`, CATCCOS omits RDMA GET/PUT and
-quiet helpers. Lowering these operations reports `RDMA is not enabled in this
+When SHMEM has `ACLSHMEM_RDMA_SUPPORT=OFF`, CATCCOS omits the explicit RDMA
+GET/PUT, quiet, sync and barrier helpers. Lowering these operations reports `RDMA is not enabled in this
 build`. CMake tracks both SHMEM configuration files and reruns configuration
 when they change. `TLA_DIST_RDMA_BACKEND` is an internal detected value.
 
@@ -202,7 +245,7 @@ sets `option_attr.data_op_engine_type` and calls `aclshmemx_init_attr`.
 The default MTE path keeps SHMEM's four-argument Python UID initializer and
 ignores `qp_num`. Host and stream barriers also use SHMEM's public Python
 bindings. For RDMA/UDMA, all ranks must use the same QP count, and kernels
-must keep `0 <= qp_idx < qp_num`. Each `(peer, qp_idx)` is submitted and waited
+must keep `0 <= qp_idx < qp_num`. Each `(pe, qp_idx)` is submitted and waited
 on sequentially by one AIV. UDMA QP APIs require `ACLSHMEM_RELAY_SUPPORT=OFF`;
 the build checks the available SHMEM configuration for this requirement.
 Older installed wheels must be replaced when updating the submodule.
@@ -291,14 +334,18 @@ HNS_1825. The tests read `TlaDistCompile.json` beside the selected compiler,
 which CMake generates and packages with the executable. Frontend validation
 and build script tests run regardless of the selected backend.
 Lit also selects tests using the build configuration: an RDMA-disabled build checks
-that RDMA GET, PUT, and quiet fail with `RDMA is not enabled in this build`;
+that explicit RDMA GET, PUT, quiet and collective operations fail with `RDMA is not enabled in this build`;
 an RDMA-enabled build runs the RDMA lowering tests instead. UDMA lowering,
 flag reservation, and diagnostic tests run in both configurations.
 
 Pytest covers communication builders and parameters, compiler/launch ABI, bitcode
 selection, SHMEM lifecycle and Matmul-ReduceScatter frontend IR, buffer geometry,
-and argument validation. Lit/FileCheck covers remote-copy lowering, atomic-add
-reset, dynamic GM normalization, operand/region diagnostics and the complete
+and argument validation. It checks typed wait calls and links UDMA GET/PUT and
+signal/wait kernels for AIV and mixed AIC/AIV. Lit/FileCheck checks that
+`tla_dist-lower-shmem-ptr-and-signal-or-wait` runs before `tla-lower-ptr`,
+preserves the remote address and signal result, and diagnoses invalid signal/wait
+operands. It also covers GET/PUT lowering, atomic-add reset, dynamic GM
+normalization, operand/region diagnostics and the complete
 example through the compiler pipeline. Native tests skip when `catlass._mlir.ir` is
 unavailable; CPU-only results do not establish native compilation or NPU
 correctness. Communication device correctness is covered by
@@ -312,7 +359,10 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
 
 These tests cover MTE GET/PUT, GM↔UB routes, atomic ADD, padded/tail tiles,
 dynamic descriptors, scratch reuse and device barrier visibility.
-Pytest collection excludes these standalone scripts. All 27 MTE cases run;
+The [sync and signal suite](tests/end_to_end/README.md#device-sync-barrier-and-signalwait)
+checks team and WORLD rendezvous and the values observed by two PEs using
+`signal_op`, `signal_wait`, `wait_op` and `wait`.
+Pytest collection excludes these standalone scripts. The MTE suite covers all supported routes;
 atomic PUT requires P2P DMA_ADD support between the selected devices. The
 distributed example additionally checks the fused Matmul-ReduceScatter result.
 

@@ -73,8 +73,8 @@ def reference_gmm2(data, scales, weights, weight_scales, expert_rows, layout: Fu
 def reference_send_rows(output, metadata, expanded, begin, count, layout: CombineLayout):
     """模拟一段完整行的回传，将结果写入各来源 rank 的 expanded 缓冲区。"""
     for row in range(begin, begin + count):
-        peer, token, slot = metadata[row, :3].tolist()
-        expanded[peer][token * layout.topk + slot] = output[row]
+        pe, token, slot = metadata[row, :3].tolist()
+        expanded[pe][token * layout.topk + slot] = output[row]
 
 
 def reference_unpermute(expanded, topk_weights, layout: CombineLayout):

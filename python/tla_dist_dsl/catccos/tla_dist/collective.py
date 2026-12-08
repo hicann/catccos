@@ -14,13 +14,53 @@ from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
+from catlass.core_api import IndexLike
+from catlass.execution_lowering import TlaLoweringError
 
-__all__ = ["barrier_all"]
+from ._comm import _as_integer_value
+
+__all__ = ["barrier", "barrier_all", "sync", "sync_all"]
+
+
+def _collective(name, transport, team, loc):
+    _core._require_frontend_state(name)
+    _runtime._require_enclosing_region(name, "vector")
+    if _runtime._has_enclosing_region("vec.func"):
+        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
+    if not isinstance(transport, str):
+        if team is not None or name.endswith("_all"):
+            raise TlaLoweringError(f"{name} expects a transport name")
+        team, transport = transport, "auto"  # sync(team) and barrier(team)
+    transport = transport.lower()
+    supported = ("auto", "rdma", "mte") if name.startswith("tla_dist.sync") else ("auto", "rdma")
+    if transport not in supported:
+        raise TlaLoweringError(f"{name} requires transport in {supported}, got {transport!r}")
+    if team is None and not name.endswith("_all"):
+        name += "_all"
+    operands = [] if team is None else [_as_integer_value(team, 32, loc=loc)]
+    attrs = {} if transport == "auto" else {"transport": mlir_ir.StringAttr.get(transport)}
+    mlir_ir.Operation.create(name, operands=operands, attributes=attrs, loc=loc)
 
 
 @dsl_user_op
-def barrier_all(*, loc: mlir_ir.Location | None = None) -> None:
-    """Synchronize all ACLSHMEM ranks from an AIV/vector region."""
-    _core._require_frontend_state("tla_dist.barrier_all")
-    _runtime._require_enclosing_region("tla_dist.barrier_all", "vector")
-    mlir_ir.Operation.create("tla_dist.barrier_all", loc=loc)
+def sync(transport: str | IndexLike = "auto", team: IndexLike | None = None, *, loc=None) -> None:
+    """Synchronize AIVs of team (default WORLD) using auto, mte or rdma."""
+    _collective("tla_dist.sync", transport, team, loc)
+
+
+@dsl_user_op
+def sync_all(transport: str = "auto", *, loc=None) -> None:
+    """Synchronize AIVs of all ranks using auto, mte or rdma."""
+    _collective("tla_dist.sync_all", transport, None, loc)
+
+
+@dsl_user_op
+def barrier(transport: str | IndexLike = "auto", team: IndexLike | None = None, *, loc=None) -> None:
+    """Complete pending communication and synchronize the team (default WORLD)."""
+    _collective("tla_dist.barrier", transport, team, loc)
+
+
+@dsl_user_op
+def barrier_all(transport: str = "auto", *, loc=None) -> None:
+    """Complete pending communication and synchronize all ranks using auto or rdma."""
+    _collective("tla_dist.barrier_all", transport, None, loc)

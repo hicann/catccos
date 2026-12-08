@@ -83,19 +83,30 @@ def test_e2e_kernel_compiles(tmp_path, transport, test, request):
     assert "tla_dist." not in result.stdout
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1
     assert result.stdout.count(f"call @shmem_{transport}_quiet(") == quiet_count
-    prefix = f"udma_{test.case.wqe_pipe}" if transport == "udma" else "rdma"
-    assert f"call @shmem_{prefix}_get(" in result.stdout or f"call @shmem_{prefix}_put(" in result.stdout
+    expected = {"get", "put"} if test.kernel in (module["mixed_get_put"], module["get_then_put"]) else {test.case.mode}
+    directions = {direction for direction in ("get", "put") if f"call @shmem_{transport}_{direction}(" in result.stdout}
+    assert directions == expected
 
 
-@pytest.mark.parametrize("test", list(MODULES["rdma"]["iter_cases"]()), ids=lambda test: test.name)
-def test_rdma_e2e_kernel_links(tmp_path, test, require_rdma):
+@pytest.mark.parametrize(
+    "transport,test",
+    [
+        pytest.param(transport, test, id=f"{transport}/{test.name}")
+        for transport, module in MODULES.items()
+        for test in module["iter_cases"]()
+        if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/"))
+    ],
+)
+def test_e2e_kernel_links(tmp_path, transport, test, request):
     from catccos.tla_dist import compiler as compiler_module
 
-    if compiler_module._execution._find_hivmc_a5() is None:
-        pytest.skip("configure CANN to check device linkage")
+    if transport == "rdma":
+        request.getfixturevalue("require_rdma")
+    if resolve_tla_dist_compile() is None or compiler_module._execution._find_hivmc_a5() is None:
+        pytest.skip("build the DSL compiler and configure CANN to check device linkage")
     artifact = tla_dist.compile(
         test.kernel,
-        type_args=kernel_args(MODULES["rdma"], test),
+        type_args=kernel_args(MODULES[transport], test),
         arch_scope="aic.c310" if test.case.mixed_kernel else "aiv.c310",
         cache_dir=tmp_path,
     )

@@ -31,7 +31,7 @@ def initial_sync_tensor(jobs, epoch=0x81):
     import torch
 
     result = torch.zeros((sync_words(jobs), 1), dtype=torch.int32)
-    # 保证第一次握手的计数为正，不会与零初始化的 peer 槽混淆。
+    # 保证第一次握手的计数为正，不会与零初始化的 PE 槽混淆。
     result[COUNTER_WORD_OFFSET::COUNTER_WORD_STRIDE, 0] = ((epoch & 127) - 1) & 127
     return result
 
@@ -77,14 +77,14 @@ def rank_handshake(sync, rank, job, jobs, world: tla.Constexpr[int], all_aiv):
     local_ptr = sync.ptr_with_coord
     slot_ptr = local_ptr + COUNTER_WORD_OFFSET + job * COUNTER_WORD_STRIDE
     count = tla.arch.load_bypass_dcache(slot_ptr) + 1
-    for peer in tla.range(job, world, jobs):
-        remote = tla_dist.shmem_ptr(sync.ptr + rank * COUNTER_WORD_STRIDE, peer)
+    for pe in tla.range(job, world, jobs):
+        remote = tla_dist.shmem_ptr(sync.ptr + rank * COUNTER_WORD_STRIDE, pe)
         tla.arch.store_bypass_dcache(remote, count)
-        peer_slot_ptr = local_ptr + peer * COUNTER_WORD_STRIDE
-        value = tla.arch.load_bypass_dcache(peer_slot_ptr)
+        pe_slot_ptr = local_ptr + pe * COUNTER_WORD_STRIDE
+        value = tla.arch.load_bypass_dcache(pe_slot_ptr)
         # C++ GmSignalWaitBarrier 使用紧轮询；不额外插入退避。
         while value != count:
-            value = tla.arch.load_bypass_dcache(peer_slot_ptr)
+            value = tla.arch.load_bypass_dcache(pe_slot_ptr)
     tla.arch.store_bypass_dcache(slot_ptr, count)
     sync_aiv(all_aiv)
 

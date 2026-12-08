@@ -20,7 +20,7 @@ from catlass.tla.typing import Tensor
 
 
 def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
-    """Normalize a peer or count operand to the integer width used by the dialect."""
+    """Normalize a PE or count operand to the integer width used by the dialect."""
     resolved = _core._resolve_bound_value(value)
     signed = True
     if isinstance(resolved, Numeric):
@@ -31,6 +31,9 @@ def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -
 
     result_type = mlir_ir.IntegerType.get_signless(width)
     if isinstance(resolved, (bool, int)):
+        # IntegerAttr.get takes an int64_t. Preserve the bits of uint64 literals.
+        if width == 64 and 1 << 63 <= resolved < 1 << 64:
+            resolved -= 1 << 64
         return mlir_ir.Operation.create(
             "arith.constant",
             results=[result_type],
@@ -72,19 +75,19 @@ def _tensor_descriptor(value: mlir_ir.Value) -> Any | None:
 def _build_scratch_operands(
     operation_name: str,
     required: bool,
-    ub_tensor: Tensor | None,
+    ub_workspace: Tensor | None,
     event_id: int | None,
     element_type: Any | None = None,
 ) -> list[mlir_ir.Value]:
-    if required and (ub_tensor is None or event_id is None):
+    if required and (ub_workspace is None or event_id is None):
         raise TlaLoweringError(f"{operation_name} requires both a UB scratch tensor and event_id")
-    if not required and (ub_tensor is not None or event_id is not None):
-        raise TlaLoweringError(f"{operation_name}: this route does not accept ub_tensor or event_id")
+    if not required and (ub_workspace is not None or event_id is not None):
+        raise TlaLoweringError(f"{operation_name}: this route does not accept ub_workspace or event_id")
 
     operands = []
-    if ub_tensor is not None:
-        _core._require_category(operation_name, "ub_tensor", ub_tensor, "tensor", 3)
-        ub_value = _core._as_value(ub_tensor)
+    if ub_workspace is not None:
+        _core._require_category(operation_name, "ub_workspace", ub_workspace, "tensor", 3)
+        ub_value = _core._as_value(ub_workspace)
         ub_desc = _tensor_descriptor(ub_value)
         if ub_desc is None:
             raise TlaLoweringError(f"{operation_name} requires a UB tensor descriptor")

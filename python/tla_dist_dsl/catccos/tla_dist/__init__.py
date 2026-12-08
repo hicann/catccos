@@ -25,36 +25,35 @@ distributed = import_module(".distributed", __name__)
 params = import_module(".params", __name__)
 
 __version__ = _version.__version__
-barrier_all = collective.barrier_all
-quiet = direct.quiet
-remote_copy = rma.remote_copy
-shmem_ptr = mem.shmem_ptr
 CompileCallable = _compiler.CompileCallable
 compile = _compiler.compile
 
-_BASE_EXPORTS = tuple(name for name in getattr(_catlass, "__all__", ()) if name != "comm")
+_DEVICE_EXPORTS = {
+    name: getattr(module, name) for module in (amo, collective, direct, mem, rma) for name in module.__all__
+}
+globals().update(_DEVICE_EXPORTS)
+
+# The pinned catlass.tla lists utils in __all__ but does not provide it.
+_BASE_EXPORTS = tuple(name for name in getattr(_catlass, "__all__", ()) if name not in {"comm", "utils"})
 _CATLASS_COMPAT_EXPORTS = {
     # Keep the downstream dtype aliases independent of upstream lazy exports.
     "fp16": "Float16",
     "bf16": "BFloat16",
     "fp32": "Float32",
 }
-__all__ = [  # noqa: PLE0604 - the pinned upstream export list is intentional
+__all__ = [  # noqa: PLE0604 - exports include upstream and device module APIs
     *_BASE_EXPORTS,
+    *_DEVICE_EXPORTS,
     "CompileCallable",
     "__version__",
     "amo",
-    "barrier_all",
     "collective",
     "compile",
     "direct",
     "distributed",
     "mem",
     "params",
-    "quiet",
-    "remote_copy",
     "rma",
-    "shmem_ptr",
 ]
 
 

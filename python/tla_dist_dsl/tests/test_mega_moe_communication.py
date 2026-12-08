@@ -234,7 +234,7 @@ def test_priority_yields_unready_combine_to_activation(monkeypatch, host_control
 
 
 @pytest.fixture
-def dispatch_peer_statistics(monkeypatch, host_control_flow):
+def dispatch_pe_statistics(monkeypatch, host_control_flow):
     # 执行真实 dispatch_slice 控制流，仅替换 UB 描述符、DMA 和底层分发。
     monkeypatch.setattr(communication.tla, "range", range)
     prefix = [9, 12, 12, 12, 25, 27]
@@ -256,8 +256,8 @@ def dispatch_peer_statistics(monkeypatch, host_control_flow):
     monkeypatch.setattr(communication.dispatch, "reload_dispatch_prefix", reload)
     monkeypatch.setattr(
         communication.dispatch,
-        "peer_count",
-        communication.dispatch.peer_count.__wrapped__,
+        "pe_count",
+        communication.dispatch.pe_count.__wrapped__,
     )
     monkeypatch.setattr(communication.dispatch, "dispatch_expert_slice_scratch", dispatch)
 
@@ -291,10 +291,10 @@ def dispatch_peer_statistics(monkeypatch, host_control_flow):
     )
 
 
-def test_dispatch_reuses_peer_statistics_across_slices_and_ub_reuse(
-    dispatch_peer_statistics,
+def test_dispatch_reuses_pe_statistics_across_slices_and_ub_reuse(
+    dispatch_pe_statistics,
 ):
-    state = dispatch_peer_statistics
+    state = dispatch_pe_statistics
     cache = state.run(0, 0, 5, 0, (-1, 0, 0, 0))
     assert cache == (0, 0, 9, 12)
     # 模拟激活复用 UB 后，下一 wave 必须拿到正确的 prefix。
@@ -307,18 +307,18 @@ def test_dispatch_reuses_peer_statistics_across_slices_and_ub_reuse(
     ]
 
 
-def test_dispatch_refreshes_peer_statistics_when_slice_expert_changes(
-    dispatch_peer_statistics,
+def test_dispatch_refreshes_pe_statistics_when_slice_expert_changes(
+    dispatch_pe_statistics,
 ):
-    state = dispatch_peer_statistics
+    state = dispatch_pe_statistics
     cache = state.run(0, 0, 12, 0, (-1, 0, 0, 0))
     cache = state.run(1, 0, 15, 1, cache)
     assert cache == (1, 0, 13, 15)
     assert state.dispatched[-1][5:8] == (15, 0, 13)
 
 
-def test_prefill_dispatch_skips_empty_worker_and_preserves_cache(dispatch_peer_statistics):
-    state = dispatch_peer_statistics
+def test_prefill_dispatch_skips_empty_worker_and_preserves_cache(dispatch_pe_statistics):
+    state = dispatch_pe_statistics
     cache = state.run(0, 0, 12, 0, (-1, 0, 0, 0), worker=3, workers=4)
     assert cache == (0, 0, 9, 12)
     state.prefix_ub[:] = [-999] * len(state.prefix_ub)
@@ -335,9 +335,9 @@ def test_prefill_dispatch_skips_empty_worker_and_preserves_cache(dispatch_peer_s
 
 
 def test_dispatch_fresh_scheduler_state_does_not_reuse_previous_launch_counts(
-    dispatch_peer_statistics,
+    dispatch_pe_statistics,
 ):
-    state = dispatch_peer_statistics
+    state = dispatch_pe_statistics
     assert state.run(0, 0, 12, 0, (-1, 0, 0, 0)) == (0, 0, 9, 12)
     # 下一轮仍从 expert 0 开始，但计数已经变化。
     state.prefix[:] = [2, 6, 13, 13, 25, 27]
