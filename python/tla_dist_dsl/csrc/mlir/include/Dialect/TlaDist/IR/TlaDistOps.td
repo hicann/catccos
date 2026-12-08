@@ -62,7 +62,7 @@ def TlaDist_PutNbiOp : TlaDist_NbiOp<"put_nbi"> {
 
 // A lexical submission boundary; completion remains an explicit quiet.
 def TlaDist_RmaBatchOp : TlaDist_Op<"rma_batch", [SingleBlock]> {
-  let arguments = (ins I32:$pe, I32:$qp_idx, AnyType:$ub_tensor,
+  let arguments = (ins I64:$pe, I64:$qp_idx, AnyType:$ub_tensor,
       ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>:$event_id,
       I32Attr:$max_wqes, StrAttr:$transport);
   let regions = (region AnyRegion:$body);

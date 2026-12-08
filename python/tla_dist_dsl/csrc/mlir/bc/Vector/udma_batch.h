@@ -37,7 +37,7 @@ static_assert(offsetof(UDMABatchState, closed) == 56);
 static_assert(offsetof(UDMABatchState, direction) == 60);
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
-CATLASS_DEVICE void validateBatchQueue(int32_t pe, int32_t qp)
+CATLASS_DEVICE void validateBatchQueue(int64_t pe, int64_t qp)
 {
     if constexpr (ACLSHMEM_RELAY_SUPPORTED || !ACLSHMEM_UDMA_SUPPORTED) {
         aclshmemi_kernel_abort("RMA batch requires Ascend950 direct UDMA without relay\n");
@@ -46,20 +46,20 @@ CATLASS_DEVICE void validateBatchQueue(int32_t pe, int32_t qp)
     auto* device = aclshmemi_get_state();
     if (!device || !device->is_aclshmem_initialized || !device->heap_base ||
         device->npes <= 0 || pe < 0 || pe >= device->npes || pe == device->mype) {
-        aclshmemi_kernel_abort("RMA batch: uninitialized runtime or invalid WORLD PE=%d\n", pe);
+        aclshmemi_kernel_abort("RMA batch: uninitialized runtime or invalid WORLD PE=%lld\n", static_cast<long long>(pe));
         return;
     }
     // No PE/QP-indexed lookup may precede these release checks.
     auto* info = aclshmemi_udma_qp_info_fetch();
-    if (!info || !info->qp_num || qp < 0 || static_cast<uint32_t>(qp) >= info->qp_num ||
+    if (!info || !info->qp_num || qp < 0 || static_cast<uint64_t>(qp) >= info->qp_num ||
         !info->direct.sq_ptr || !info->direct.scq_ptr || !info->direct.mem_ptr) {
-        aclshmemi_kernel_abort("RMA batch: uninitialized UDMA queues or invalid QP=%d\n", qp);
+        aclshmemi_kernel_abort("RMA batch: uninitialized UDMA queues or invalid QP=%lld\n", static_cast<long long>(qp));
         return;
     }
 }
 
 CATLASS_DEVICE void beginBatch(
-    UDMABatchState& state, __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp, int32_t capacity, int32_t event)
+    UDMABatchState& state, __ubuf__ uint8_t* scratch, int64_t pe, int64_t qp, int32_t capacity, int32_t event)
 {
     validateBatchQueue(pe, qp);
     if (capacity < 1 || capacity > 32757 || event < 0 || event >= 8 ||
@@ -68,8 +68,8 @@ CATLASS_DEVICE void beginBatch(
         return;
     }
     state = UDMABatchState{}; // including the actual native object's reserved field
-    state.pe = pe;
-    state.qp = qp;
+    state.pe = static_cast<int32_t>(pe);
+    state.qp = static_cast<uint32_t>(qp);
     state.capacity = capacity;
     state.event = event;
     state.scratch = reinterpret_cast<uint64_t>(scratch);

@@ -183,7 +183,7 @@ REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
 #undef REGISTER_NETWORK_COPY
 
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_batch_begin(
-    void* opaque, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t pe, int32_t qp, int32_t capacity, int32_t event)
+    void* opaque, memref_t<__ubuf__ uint8_t, 1>* ub, int64_t pe, int64_t qp, int32_t capacity, int32_t event)
 {
     beginBatch(*reinterpret_cast<UDMABatchState*>(opaque),
         reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), pe, qp, capacity, event);

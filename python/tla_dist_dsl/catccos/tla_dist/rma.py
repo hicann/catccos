@@ -10,14 +10,15 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import replace
-from typing import ContextManager
 
 from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
+from catlass.base_dsl.typing import Numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.params import AtomicMode
@@ -182,6 +183,16 @@ def put_nbi(
     _build_nbi(dst, src, pe, params, "put", loc)
 
 
+def _batch_queue_operand(value, name, loc):
+    resolved = _core._resolve_bound_value(value)
+    constant = resolved.value if isinstance(resolved, Numeric) else resolved
+    if isinstance(constant, int) and not -(1 << 31) <= constant < (1 << 31):
+        raise TlaLoweringError(f"rma.batch: constant {name} is outside the Int32 rank/QP range")
+    # Preserve dynamic IndexLike width until release validation. In particular,
+    # 2**32+1 must never wrap to a valid rank or queue index.
+    return _as_integer_value(value, 64, loc=loc)
+
+
 class RmaBatch:
     """Build-time handle for one lexical RMA submission scope."""
 
@@ -206,8 +217,8 @@ class RmaBatch:
         _core._require_frontend_state("tla_dist.rma_batch")
         _runtime._require_enclosing_region("tla_dist.rma_batch", "vector")
         operands = [
-            _as_integer_value(self._pe, 32, loc=self._loc),
-            _as_integer_value(self._params.qp_idx, 32, loc=self._loc),
+            _batch_queue_operand(self._pe, "pe", self._loc),
+            _batch_queue_operand(self._params.qp_idx, "qp_idx", self._loc),
         ]
         operands.extend(
             _build_scratch_operands(
@@ -275,7 +286,7 @@ def batch(
     *,
     max_wqes: int = 4,
     loc: mlir_ir.Location | None = None,
-) -> ContextManager[RmaBatch]:
+) -> AbstractContextManager[RmaBatch]:
     """Batch one PE/QP's GET or PUT requests; exit submits, quiet completes.
 
     Each physical batch holds at most max_wqes WQEs, using 64 bytes of UB per

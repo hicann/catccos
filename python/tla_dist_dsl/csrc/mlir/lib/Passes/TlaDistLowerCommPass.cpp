@@ -584,6 +584,10 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
         for (auto arg : initArgs) types.push_back(arg.getType());
         auto init = getOrCreateAivRuntimeCall(module, "shmem_udma_batch_begin", types);
         rewriter.create<func::CallOp>(loc, init, initArgs);
+        // Legacy NBI's rank/QP operand ABI is i32. These conversions occur
+        // after batch_begin has release-validated the original i64 values.
+        Value pe32 = rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), batch.getPe());
+        Value qp32 = rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), batch.getQpIdx());
         bool get = false;
         SmallVector<Operation*> copies;
         batch.walk([&](Operation* op) {
@@ -594,8 +598,7 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
             get |= isGet;
             rewriter.setInsertionPoint(copy);
             OperationState replacement(copy->getLoc(), isGet ? "tla_dist.get_nbi" : "tla_dist.put_nbi");
-            replacement.addOperands({copy->getOperand(0), copy->getOperand(1), batch.getPe(),
-                                     batch.getQpIdx(), batch.getUbTensor()});
+            replacement.addOperands({copy->getOperand(0), copy->getOperand(1), pe32, qp32, batch.getUbTensor()});
             replacement.addAttribute("transport", batch.getTransportAttr());
             replacement.addAttribute("event_id", batch.getEventIdAttr());
             auto* immediate = rewriter.create(replacement);

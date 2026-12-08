@@ -136,10 +136,10 @@ int main() {
         }
         assert(s.closed && !s.has_tail && s.native.pending_count==0 && s.native.reserved==0);
     }
-    for(int pe : {-1,0,3}) {
+    for(int64_t pe : {-1LL,0LL,3LL,4294967297LL}) {
         try { validateBatchQueue(pe,0); assert(false); } catch(const std::runtime_error&) {}
     }
-    for(int qp : {-1,2}) {
+    for(int64_t qp : {-1LL,2LL,4294967297LL}) {
         try { validateBatchQueue(1,qp); assert(false); } catch(const std::runtime_error&) {}
     }
 }

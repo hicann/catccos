@@ -859,3 +859,11 @@ def test_rma_batch_mixed_request_dtypes():
     )
     assert text.count('"tla_dist.batch_put_nbi"') == 2
     assert text.count('"tla_dist.batch_end"') == 1
+
+
+@pytest.mark.parametrize("queue_name", ["pe", "qp_idx"])
+def test_rma_batch_preserves_dynamic_queue_width_and_rejects_large_constants(queue_name):
+    from catccos.tla_dist.rma import _batch_queue_operand
+
+    with pytest.raises(TlaLoweringError, match="outside the Int32"):
+        _batch_queue_operand(2**32 + 1, queue_name, None)

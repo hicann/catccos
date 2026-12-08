@@ -33,4 +33,3 @@ CATLASS_DEVICE void forEachTileSegment(
         }
     }
 }
-
