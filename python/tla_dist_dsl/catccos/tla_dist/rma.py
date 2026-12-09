@@ -119,7 +119,7 @@ def _build_nbi(
         raise TlaLoweringError(f"{operation_name}: atomic ADD requires a GM destination")
 
     if _batch_copy:
-        mlir_ir.Operation.create(f"tla_dist.batch_{mode}_nbi", operands=[dst_value, src_value], loc=loc)
+        _create_dist_op(f"tla_dist.batch_{mode}_nbi", operands=[dst_value, src_value], loc=loc)
         return
 
     operands = [
@@ -237,7 +237,7 @@ class RmaBatch:
             )
         )
         i32 = mlir_ir.IntegerType.get_signless(32)
-        self._op = mlir_ir.Operation.create(
+        self._op = _create_dist_op(
             "tla_dist.rma_batch",
             operands=operands,
             attributes={
@@ -258,7 +258,7 @@ class RmaBatch:
     def __exit__(self, exc_type, exc, traceback):
         try:
             if exc_type is None:
-                mlir_ir.Operation.create("tla_dist.batch_end", loc=self._loc)
+                _create_dist_op("tla_dist.batch_end", loc=self._loc)
         finally:
             self._live = False
             _active_batch.reset(self._token)

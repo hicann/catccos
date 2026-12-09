@@ -884,3 +884,29 @@ def test_rma_batch_compile_validates_source_before_shared_pipeline(monkeypatch):
     monkeypatch.setattr(compiler, "_compile_fusion", unexpected_lowering)
     with pytest.raises(TlaLoweringError, match="return"):
         tla_dist.compile(kernel, _tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub))
+
+
+def test_rma_batch_registers_dialect_before_creating_ops_in_cold_context():
+    from catlass.base_dsl import BaseDSL
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor):
+        params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=workspace, event_id=2)
+        with tla.vector():  # noqa: SIM117 - batch needs its own lexical with
+            with tla_dist.rma.batch(1, params) as batch:
+                batch.put_nbi(dst, src)
+
+    # No quiet or other communication loads the dialect on this path. Each
+    # BaseDSL lowering owns a fresh Context, so batch must register it first.
+    lowered = BaseDSL()._lower(
+        kernel.fn,
+        kind=kernel.kind,
+        options=dict(kernel.options),
+        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub)),
+        location=kernel.decorator_location,
+    )
+    text = lowered.asm(generic=True)
+    for name in ("tla_dist.rma_batch", "tla_dist.batch_put_nbi", "tla_dist.batch_end"):
+        assert lowered.context.is_registered_operation(name)
+        assert text.count(f'"{name}"') == 1
+    assert lowered.module.operation.verify()
