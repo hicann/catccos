@@ -100,14 +100,11 @@ def validate_caller_scope(error_type):
         candidates = [
             node
             for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.With)
-            and node.lineno <= frame.f_lineno <= node.end_lineno
+            if isinstance(node, ast.With) and node.lineno <= frame.f_lineno <= node.end_lineno
         ]
         if not candidates:
             raise error_type("RMA batch requires inspectable lexical with source")
-        validate_scope(
-            min(candidates, key=lambda node: node.end_lineno - node.lineno), error_type
-        )
+        validate_scope(min(candidates, key=lambda node: node.end_lineno - node.lineno), error_type)
     finally:
         del frame
 
@@ -159,10 +156,7 @@ def validate_kernel_batches(fn, batch_callable, error_type):
             if isinstance(node, ast.With):
                 for item in node.items:
                     expr = item.context_expr
-                    if (
-                        isinstance(expr, ast.Call)
-                        and resolve(expr.func) is batch_callable
-                    ):
+                    if isinstance(expr, ast.Call) and resolve(expr.func) is batch_callable:
                         validate_scope(node, error_type)
                         binding = node.items[0].optional_vars.id
                         scopes = [
@@ -179,24 +173,16 @@ def validate_kernel_batches(fn, batch_callable, error_type):
                                 and isinstance(use.ctx, ast.Load)
                                 and use.id == binding
                                 and getattr(use, "lineno", 0) > node.end_lineno
-                                and not any(
-                                    scope.lineno <= use.lineno <= scope.end_lineno
-                                    for scope in scopes
-                                )
+                                and not any(scope.lineno <= use.lineno <= scope.end_lineno for scope in scopes)
                             ):
-                                raise error_type(
-                                    "RMA batch handle cannot be used outside its lexical scope"
-                                )
+                                raise error_type("RMA batch handle cannot be used outside its lexical scope")
             if isinstance(node, ast.Call):
                 called = resolve(node.func)
                 underlying = getattr(called, "fn", called)
                 if (
                     inspect.isfunction(underlying)
                     and underlying is not batch_callable
-                    and (
-                        hasattr(called, "fn")
-                        or underlying.__module__ == target.__module__
-                    )
+                    and (hasattr(called, "fn") or underlying.__module__ == target.__module__)
                 ):
                     visit_function(called)
 

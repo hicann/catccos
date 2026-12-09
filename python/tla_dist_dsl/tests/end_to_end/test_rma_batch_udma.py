@@ -204,9 +204,7 @@ def make_kernel():
                 layoutTag=tla.arch.RowMajor,
             ),
         )
-        control = tla.tile_view(
-            root, tla.make_shape(1, 16 * capacity), tla.make_coord(1, 0)
-        )
+        control = tla.tile_view(root, tla.make_shape(1, 16 * capacity), tla.make_coord(1, 0))
         dtype = tla.BFloat16 if case.dtype == "bfloat16" else tla.Float32
         local_ptr = tla.allocate(2048, dtype, tla.AddressSpace.ub, 32)
         local = tla.make_tensor(
@@ -230,8 +228,7 @@ def make_kernel():
             end_q = block + 1 if case.parallel else case.queues
             for repetition in tla.range(case.rounds):
                 if (  # noqa: SIM102 - DSL predicate boundary
-                    block < (2 if case.parallel else 1)
-                    and tla.arch.sub_block_idx() == 0
+                    block < (2 if case.parallel else 1) and tla.arch.sub_block_idx() == 0
                 ):
                     if not case.multi_pe or rank == 0:
                         peers = world - 1 if case.multi_pe else 1
@@ -242,76 +239,42 @@ def make_kernel():
                                     qp_idx=q, ub_workspace=control, event_id=0
                                 )
                                 for scope in tla.range(case.scopes):
-                                    with tla_dist.rma.batch(
-                                        selected, params, **options
-                                    ) as batch:
+                                    with tla_dist.rma.batch(selected, params, **options) as batch:
                                         for index in tla.range(count):
-                                            if (
-                                                not case.sparse
-                                                or index % modulus != phase
-                                            ):
-                                                offset = (
-                                                    (p * case.queues + q) * case.scopes
-                                                    + scope
-                                                ) * count + index
+                                            if not case.sparse or index % modulus != phase:
+                                                offset = ((p * case.queues + q) * case.scopes + scope) * count + index
                                                 # tile_view coordinates are tile units:
                                                 # rows=2 starts at 2*offset, without overlap.
                                                 row = (
                                                     offset
-                                                    if not case.middle_empty
-                                                    or index % modulus != phase
-                                                    else count
-                                                    * peers
-                                                    * case.queues
-                                                    * case.scopes
+                                                    if not case.middle_empty or index % modulus != phase
+                                                    else count * peers * case.queues * case.scopes
                                                 )
                                                 coord = tla.make_coord(row, 0)
-                                                target = tla.tile_view(
-                                                    dst, shape, coord
-                                                )
-                                                source = tla.tile_view(
-                                                    src, shape, coord
-                                                )
+                                                target = tla.tile_view(dst, shape, coord)
+                                                source = tla.tile_view(src, shape, coord)
                                                 if tla.const_expr(case.mode == "get"):
                                                     batch.get_nbi(target, source)
                                                 else:
                                                     batch.put_nbi(target, source)
                                                 if tla.const_expr(case.mixed_dtype):
-                                                    other_dst = tla.tile_view(
-                                                        dst_bf, shape, coord
-                                                    )
-                                                    other_src = tla.tile_view(
-                                                        src_bf, shape, coord
-                                                    )
-                                                    if tla.const_expr(
-                                                        case.mode == "get"
-                                                    ):
-                                                        batch.get_nbi(
-                                                            other_dst, other_src
-                                                        )
+                                                    other_dst = tla.tile_view(dst_bf, shape, coord)
+                                                    other_src = tla.tile_view(src_bf, shape, coord)
+                                                    if tla.const_expr(case.mode == "get"):
+                                                        batch.get_nbi(other_dst, other_src)
                                                     else:
-                                                        batch.put_nbi(
-                                                            other_dst, other_src
-                                                        )
+                                                        batch.put_nbi(other_dst, other_src)
                                         if tla.const_expr(case.empty_tail):
                                             empty_coord = tla.make_coord(count, 0)
                                             if tla.const_expr(case.mode == "get"):
                                                 batch.get_nbi(
-                                                    tla.tile_view(
-                                                        dst, shape, empty_coord
-                                                    ),
-                                                    tla.tile_view(
-                                                        src, shape, empty_coord
-                                                    ),
+                                                    tla.tile_view(dst, shape, empty_coord),
+                                                    tla.tile_view(src, shape, empty_coord),
                                                 )
                                             else:
                                                 batch.put_nbi(
-                                                    tla.tile_view(
-                                                        dst, shape, empty_coord
-                                                    ),
-                                                    tla.tile_view(
-                                                        src, shape, empty_coord
-                                                    ),
+                                                    tla.tile_view(dst, shape, empty_coord),
+                                                    tla.tile_view(src, shape, empty_coord),
                                                 )
                                         if tla.const_expr(case.long_short):
                                             small = tla.make_shape(1, 16)
@@ -329,17 +292,11 @@ def make_kernel():
                         for wait_peer in tla.range(peers):
                             wait_target = wait_peer + 1 if case.multi_pe else peer
                             for wait_qp in tla.range(first_q, end_q):
-                                wait_params = tla_dist.params.UDMARemoteCopyParams(
-                                    qp_idx=wait_qp
-                                )
+                                wait_params = tla_dist.params.UDMARemoteCopyParams(qp_idx=wait_qp)
                                 tla_dist.quiet(wait_target, wait_params)
                         # No barrier/collective intervenes here or follows these
                         # observations. Parallel AIVs touch disjoint queue rows.
-                        first = (
-                            first_q * count * case.rows * case.scopes
-                            if case.parallel
-                            else 0
-                        )
+                        first = first_q * count * case.rows * case.scopes if case.parallel else 0
                         rows = (
                             count * case.rows * case.scopes
                             if case.parallel
@@ -490,18 +447,12 @@ def run_case(runtime, kernel, case):
         try:
             for slot, dtype_name in enumerate((case.dtype, "bfloat16")):
                 active = slot == 0 or case.mixed_dtype
-                nrows, source_stride, target_stride = (
-                    (rows, case.stride, case.output_stride) if active else (1, 16, 16)
-                )
+                nrows, source_stride, target_stride = (rows, case.stride, case.output_stride) if active else (1, 16, 16)
                 dtype = getattr(torch, dtype_name)
                 bits = 16 if dtype == torch.bfloat16 else 32
                 raw_dtype = torch.int16 if bits == 16 else torch.int32
-                src_root = shmem.symmetric_tensor(
-                    (nrows + 2 * guard, source_stride), dtype
-                )
-                dst_root = shmem.symmetric_tensor(
-                    (nrows + 2 * guard, target_stride), dtype
-                )
+                src_root = shmem.symmetric_tensor((nrows + 2 * guard, source_stride), dtype)
+                dst_root = shmem.symmetric_tensor((nrows + 2 * guard, target_stride), dtype)
                 allocations.extend((src_root, dst_root))
                 src = src_root[guard : guard + nrows]
                 dst = dst_root[guard : guard + nrows]
@@ -519,9 +470,7 @@ def run_case(runtime, kernel, case):
                         ).to(src.device)
                     )
                 dst_root.view(raw_dtype).fill_(-1)
-                arguments.extend(
-                    (_tensor(runtime, dst, True), _tensor(runtime, src, True))
-                )
+                arguments.extend((_tensor(runtime, dst, True), _tensor(runtime, src, True)))
                 roots.append((dst_root, src_root, nrows, bits, slot, active))
             primary_dtype = getattr(torch, case.dtype)
             observed = torch.empty(
@@ -529,17 +478,13 @@ def run_case(runtime, kernel, case):
                 dtype=primary_dtype,
                 device=src.device,
             )
-            observed.view(
-                torch.int16 if case.dtype == "bfloat16" else torch.int32
-            ).fill_(-1)
+            observed.view(torch.int16 if case.dtype == "bfloat16" else torch.int32).fill_(-1)
             replacement = torch.empty(
                 (rows, case.stride) if case.reuse else (1, 16),
                 dtype=primary_dtype,
                 device=src.device,
             )
-            raw_replacement = replacement.view(
-                torch.int16 if case.dtype == "bfloat16" else torch.int32
-            ).flatten()
+            raw_replacement = replacement.view(torch.int16 if case.dtype == "bfloat16" else torch.int32).flatten()
             for start in range(0, raw_replacement.numel(), chunk):
                 raw_replacement[start : start + chunk].copy_(
                     payload(
@@ -551,9 +496,7 @@ def run_case(runtime, kernel, case):
                         3,
                     ).to(src.device)
                 )
-            arguments.extend(
-                (_tensor(runtime, observed, True), _tensor(runtime, replacement, True))
-            )
+            arguments.extend((_tensor(runtime, observed, True), _tensor(runtime, replacement, True)))
             scalars = [
                 tla.Int32(case.count),
                 tla.Int32((runtime.rank + 1) % runtime.world_size),
@@ -563,9 +506,7 @@ def run_case(runtime, kernel, case):
                 tla.Int32(1),
             ]
         except Exception as exc:  # noqa: BLE001 - gather preparation failures on every rank
-            preparation_error = (
-                f"batch input preparation failed: {type(exc).__name__}: {exc}"
-            )
+            preparation_error = f"batch input preparation failed: {type(exc).__name__}: {exc}"
         runtime.check_errors(preparation_error)
         artifact = runtime.compile(
             kernel,
@@ -573,9 +514,7 @@ def run_case(runtime, kernel, case):
             *scalars,
             case,
         )
-        runtime.launch(
-            artifact, *arguments, *scalars, block_num=2 if case.parallel else 1
-        )
+        runtime.launch(artifact, *arguments, *scalars, block_num=2 if case.parallel else 1)
         # Expected results are checked in bounded chunks, including prefix/suffix
         # rows and row padding. Large requests never materialize a huge int64 oracle.
         for dst_root, src_root, nrows, bits, slot, active in roots:
@@ -603,46 +542,26 @@ def run_case(runtime, kernel, case):
                             # Guard positions are not overwritten; use a valid
                             # dummy address there before applying the valid mask.
                             replacement_index = (index - guard * stride).clamp_min(0)
-                            replaced = payload_at(
-                                torch, replacement_index, runtime.rank, bits, 3
-                            )
+                            replaced = payload_at(torch, replacement_index, runtime.rank, bits, 3)
                             want[valid] = replaced[valid]
                     else:
                         want = torch.full((size,), -1, dtype=raw_dtype)
                         tiles = row // case.rows
-                        live = (
-                            valid
-                            & active
-                            & (tiles < case.count * case.scopes * case.queues * peers)
-                        )
+                        live = valid & active & (tiles < case.count * case.scopes * case.queues * peers)
                         if case.sparse or case.middle_empty:
                             live &= (tiles % max(1, case.count)) % 3 != 1
                         live &= column < case.columns + (16 if case.long_short else 0)
                         for p in range(peers):
                             receives = not case.multi_pe or (
-                                runtime.rank == 0
-                                if case.mode == "get"
-                                else runtime.rank == p + 1
+                                runtime.rank == 0 if case.mode == "get" else runtime.rank == p + 1
                             )
                             if receives:
                                 source_rank = (
-                                    (
-                                        p + 1
-                                        if case.multi_pe
-                                        else (runtime.rank + 1) % runtime.world_size
-                                    )
+                                    (p + 1 if case.multi_pe else (runtime.rank + 1) % runtime.world_size)
                                     if case.mode == "get"
-                                    else (
-                                        0
-                                        if case.multi_pe
-                                        else (runtime.rank - 1) % runtime.world_size
-                                    )
+                                    else (0 if case.multi_pe else (runtime.rank - 1) % runtime.world_size)
                                 )
-                                selected = live & (
-                                    tiles
-                                    // max(1, case.count * case.scopes * case.queues)
-                                    == p
-                                )
+                                selected = live & (tiles // max(1, case.count * case.scopes * case.queues) == p)
                                 # Source and destination may have different row strides.
                                 source_index = (row + guard) * case.stride + column
                                 words = payload_at(
@@ -687,9 +606,7 @@ def main():
     from test_remote_copy_udma import initialized_runtime
 
     kernel = make_kernel()
-    heap_size = (
-        768 * 1024 * 1024 if any(case.large for case in cases) else 64 * 1024 * 1024
-    )
+    heap_size = 768 * 1024 * 1024 if any(case.large for case in cases) else 64 * 1024 * 1024
     with initialized_runtime(heap_size=heap_size) as runtime:
         if not 2 <= runtime.world_size <= PAYLOAD_MAX_RANKS:
             raise RuntimeError("payload domains support 2 through 8 ranks")

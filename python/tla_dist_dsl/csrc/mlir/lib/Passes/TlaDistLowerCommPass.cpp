@@ -183,8 +183,8 @@ bool usesAutoSync(Operation* op)
 template <typename NbiOp>
 class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
 public:
-    LowerNbiPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache,
-                    DenseMap<Operation*, Value>& batchStates)
+    LowerNbiPattern(
+        MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache, DenseMap<Operation*, Value>& batchStates)
         : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache), batchStates(batchStates)
     {}
 
@@ -304,7 +304,8 @@ public:
 
         if (batchState) {
             calleeName = "shmem_udma_batch_" + direction.str();
-            if (srcDesc.elementType.isBF16()) calleeName += "_bfloat16_t";
+            if (srcDesc.elementType.isBF16())
+                calleeName += "_bfloat16_t";
         }
 
         auto buildRuntimeMemref = [&](const ::tla::TensorDescriptor& descriptor) -> FailureOr<Value> {
@@ -557,31 +558,41 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
     SmallVector<RmaBatchOp> batches;
     module.walk([&](RmaBatchOp batch) { batches.push_back(batch); });
     for (auto batch : batches) {
-        if (failed(batch.verify())) return failure();
+        if (failed(batch.verify()))
+            return failure();
         PatternRewriter rewriter(module.getContext());
         rewriter.setInsertionPoint(batch);
         Location loc = batch.getLoc();
         auto ubOp = batch.getUbTensor().getDefiningOp<::tla::TensorDescOp>();
-        if (!ubOp) return batch.emitOpError("expected UB tensor_desc operand");
+        if (!ubOp)
+            return batch.emitOpError("expected UB tensor_desc operand");
         auto desc = ::tla::descriptorFromTensorDescOp(ubOp);
-        if (failed(desc)) return batch.emitOpError("failed to decode UB descriptor");
+        if (failed(desc))
+            return batch.emitOpError("failed to decode UB descriptor");
         auto scratch = buildControlBuffer(batch, *desc, 64LL * batch.getMaxWqes(), rewriter);
-        if (failed(scratch)) return failure();
+        if (failed(scratch))
+            return failure();
         auto function = batch->getParentOfType<func::FuncOp>();
-        if (!function || function.empty()) return batch.emitOpError("expected an enclosing AIV function");
+        if (!function || function.empty())
+            return batch.emitOpError("expected an enclosing AIV function");
         Value state;
         {
             OpBuilder::InsertionGuard guard(rewriter);
             rewriter.setInsertionPointToStart(&function.getBody().front());
             Value words = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(7));
-            state = rewriter.create<LLVM::AllocaOp>(loc,
-                LLVM::LLVMPointerType::get(module.getContext()), rewriter.getI64Type(), words, 8);
+            state = rewriter.create<LLVM::AllocaOp>(
+                loc, LLVM::LLVMPointerType::get(module.getContext()), rewriter.getI64Type(), words, 8);
         }
-        SmallVector<Value> initArgs = {state, *scratch, batch.getPe(), batch.getQpIdx(),
+        SmallVector<Value> initArgs = {
+            state,
+            *scratch,
+            batch.getPe(),
+            batch.getQpIdx(),
             rewriter.create<arith::ConstantIntOp>(loc, batch.getMaxWqes(), 32),
             rewriter.create<arith::ConstantIntOp>(loc, batch.getEventId(), 32)};
         SmallVector<Type> types;
-        for (auto arg : initArgs) types.push_back(arg.getType());
+        for (auto arg : initArgs)
+            types.push_back(arg.getType());
         auto init = getOrCreateAivRuntimeCall(module, "shmem_udma_batch_begin", types);
         rewriter.create<func::CallOp>(loc, init, initArgs);
         // Legacy NBI's rank/QP operand ABI is i32. These conversions occur
@@ -591,7 +602,8 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
         bool get = false;
         SmallVector<Operation*> copies;
         batch.walk([&](Operation* op) {
-            if (isa<BatchGetNbiOp, BatchPutNbiOp>(op)) copies.push_back(op);
+            if (isa<BatchGetNbiOp, BatchPutNbiOp>(op))
+                copies.push_back(op);
         });
         for (auto* copy : copies) {
             bool isGet = isa<BatchGetNbiOp>(copy);
@@ -609,8 +621,8 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
         auto end = batch.getBody().front().getTerminator();
         rewriter.eraseOp(end);
         rewriter.inlineBlockBefore(&batch.getBody().front(), batch);
-        auto finish = getOrCreateAivRuntimeCall(module,
-            get ? "shmem_udma_batch_end_get" : "shmem_udma_batch_end_put", {state.getType()});
+        auto finish = getOrCreateAivRuntimeCall(
+            module, get ? "shmem_udma_batch_end_get" : "shmem_udma_batch_end_put", {state.getType()});
         rewriter.create<func::CallOp>(loc, finish, ValueRange{state});
         rewriter.eraseOp(batch);
     }

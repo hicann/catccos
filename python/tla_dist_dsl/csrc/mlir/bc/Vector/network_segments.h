@@ -17,7 +17,8 @@ CATLASS_DEVICE void forEachTileSegment(
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
-    if (!rows || !columns) return;
+    if (!rows || !columns)
+        return;
     if (srcDesc.stride0 == static_cast<int64_t>(columns) && dstDesc.stride0 == static_cast<int64_t>(columns)) {
         columns *= rows;
         rows = 1;
@@ -33,8 +34,9 @@ CATLASS_DEVICE void forEachTileSegment(
         for (uint64_t offset = 0; offset < columns;) {
             uint64_t remaining = columns - offset;
             uint32_t count = static_cast<uint32_t>(remaining < maxElements ? remaining : maxElements);
-            consumer(reinterpret_cast<__gm__ uint8_t*>(to + offset),
-                     reinterpret_cast<__gm__ uint8_t*>(from + offset), count * sizeof(T));
+            consumer(
+                reinterpret_cast<__gm__ uint8_t*>(to + offset), reinterpret_cast<__gm__ uint8_t*>(from + offset),
+                count * sizeof(T));
             offset += count;
         }
     }

@@ -23,9 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def scope_module():
-    spec = importlib.util.spec_from_file_location(
-        "batch_scope_test", ROOT / "catccos/tla_dist/_batch_scope.py"
-    )
+    spec = importlib.util.spec_from_file_location("batch_scope_test", ROOT / "catccos/tla_dist/_batch_scope.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -48,9 +46,7 @@ def scope_module():
     ],
 )
 def test_scope_rejects_escape_and_nonlocal_exits(body):
-    node = ast.parse(
-        "with rma.batch(pe, params) as batch:\n    " + body.replace("\n", "\n    ")
-    ).body[0]
+    node = ast.parse("with rma.batch(pe, params) as batch:\n    " + body.replace("\n", "\n    ")).body[0]
     with pytest.raises(ValueError):
         scope_module().validate_scope(node)
 
@@ -195,9 +191,7 @@ def test_original_source_aliases_are_validated(tmp_path, declaration):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     with pytest.raises(ValueError, match="return"):
-        scope_module().validate_kernel_batches(
-            module.kernel, module.batch_callable, ValueError
-        )
+        scope_module().validate_kernel_batches(module.kernel, module.batch_callable, ValueError)
 
 
 def test_reachable_helper_and_lexical_escape_are_validated(tmp_path):
@@ -215,9 +209,7 @@ def test_reachable_helper_and_lexical_escape_are_validated(tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     with pytest.raises(ValueError, match="outside"):
-        scope_module().validate_kernel_batches(
-            module.kernel, module.batch_callable, ValueError
-        )
+        scope_module().validate_kernel_batches(module.kernel, module.batch_callable, ValueError)
 
 
 def test_real_cpp_segmentation(tmp_path):
@@ -319,9 +311,7 @@ def test_e2e_cases_have_real_sparse_empty_completion_and_ring_pressure():
         for dtype in ("float32", "bfloat16"):
             assert f"large-segment/{mode}/{dtype}" in names
             assert f"parallel-qp/{mode}/{dtype}" in names
-            selected = next(
-                case for case in cases if case.name == f"middle-empty/{mode}/{dtype}"
-            )
+            selected = next(case for case in cases if case.name == f"middle-empty/{mode}/{dtype}")
             assert [i for i in range(selected.count) if selected.live(i)] == [
                 0,
                 2,
@@ -331,26 +321,21 @@ def test_e2e_cases_have_real_sparse_empty_completion_and_ring_pressure():
                 8,
                 9,
             ]
-            assert {
-                case.capacity
-                for case in cases
-                if case.name.startswith(f"capacity/{mode}/{dtype}/")
-            } == {None, 1, 3, 4, 8}
+            assert {case.capacity for case in cases if case.name.startswith(f"capacity/{mode}/{dtype}/")} == {
+                None,
+                1,
+                3,
+                4,
+                8,
+            }
             for case in cases:
                 if case.name == f"large-segment/{mode}/{dtype}":
-                    assert (
-                        case.columns * (2 if dtype == "bfloat16" else 4)
-                        == 256 * 1024 * 1024 + 64
-                    )
-                    assert (
-                        case.stride - case.columns == 32
-                    )  # 16 tail elements, 16 untouched guard
+                    assert case.columns * (2 if dtype == "bfloat16" else 4) == 256 * 1024 * 1024 + 64
+                    assert case.stride - case.columns == 32  # 16 tail elements, 16 untouched guard
                     assert case.observe == (mode == "get")
                     assert case.reuse == (mode == "put")
         pressure = next(case for case in cases if case.name == f"cq-rounds/{mode}")
-        assert (
-            (pressure.count + pressure.capacity - 1) // pressure.capacity
-        ) * pressure.rounds > 32768
+        assert ((pressure.count + pressure.capacity - 1) // pressure.capacity) * pressure.rounds > 32768
         reuse = next(case for case in cases if case.name == f"scope-reuse/{mode}")
         assert reuse.scopes == 3 and reuse.total_rows() == reuse.scopes * reuse.count
 
@@ -369,18 +354,13 @@ def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses(
         int16=np.int16,
         int32=np.int32,
         int64=np.int64,
-        arange=lambda first, last, dtype: np.arange(first, last, dtype=dtype).view(
-            Vector
-        ),
+        arange=lambda first, last, dtype: np.arange(first, last, dtype=dtype).view(Vector),
     )
     for bits in (16, 32):
         for rank in (0, 1, 2):
             for start in (0, 8192, 16384, 524288, 67108864):
                 actual = module["payload"](shim, 64, start, rank, bits, 0)
-                expected = [
-                    module["payload_word"](index, rank, bits)
-                    for index in range(start, start + 64)
-                ]
+                expected = [module["payload_word"](index, rank, bits) for index in range(start, start + 64)]
                 assert list(actual) == expected
         # The previous 8192-word periodic pattern hid these address swaps.
         first = module["payload"](shim, 2, 2, 1, bits)
@@ -399,20 +379,17 @@ def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses(
             earlier = module["payload"](shim, 2, 33554436, 0, bits)
             other_pe = module["payload"](shim, 2, 4, 1, bits)
         assert tuple(earlier) != tuple(other_pe)
-        assert [module["payload_word"](16777220, 0, 32)] != [
-            module["payload_word"](4, 1, 32)
-        ]
-        assert tuple(
-            module["payload_word"](33554436 + i, 0, 16) for i in range(2)
-        ) != tuple(module["payload_word"](4 + i, 1, 16) for i in range(2))
+        assert [module["payload_word"](16777220, 0, 32)] != [module["payload_word"](4, 1, 32)]
+        assert tuple(module["payload_word"](33554436 + i, 0, 16) for i in range(2)) != tuple(
+            module["payload_word"](4 + i, 1, 16) for i in range(2)
+        )
 
         # Every current large-case root fits the address domain. Validate its
         # last pair/word against all PE/slot domains, not just the first words.
         case = next(
             case
             for case in module["iter_cases"]()
-            if case.name
-            == f"large-segment/get/{'bfloat16' if bits == 16 else 'float32'}"
+            if case.name == f"large-segment/get/{'bfloat16' if bits == 16 else 'float32'}"
         )
         last = case.total_rows() * case.stride
         assert (last - 1 if bits == 32 else (last - 1) // 2) < 1 << 27
@@ -421,10 +398,7 @@ def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses(
             for rank in range(8):
                 for slot in range(4):
                     actual = module["payload"](shim, 2, boundary, rank, bits, slot)
-                    expected = [
-                        module["payload_word"](boundary + i, rank, bits, slot)
-                        for i in range(2)
-                    ]
+                    expected = [module["payload_word"](boundary + i, rank, bits, slot) for i in range(2)]
                     assert list(actual) == expected
                     markers.add(tuple(actual))
             assert len(markers) == 8 * 4
@@ -442,33 +416,20 @@ def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses(
 
 def test_e2e_completion_has_no_collective_between_quiet_and_observation():
     tree = ast.parse((ROOT / "tests/end_to_end/test_rma_batch_udma.py").read_text())
-    kernel = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "kernel"
-    )
+    kernel = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "kernel")
     calls = [node for node in ast.walk(kernel) if isinstance(node, ast.Call)]
     assert not any(
-        isinstance(call.func, ast.Attribute)
-        and call.func.attr in ("barrier_all", "barrier", "sync_all")
+        isinstance(call.func, ast.Attribute) and call.func.attr in ("barrier_all", "barrier", "sync_all")
         for call in calls
     )
-    quiet = [
-        call
-        for call in calls
-        if isinstance(call.func, ast.Attribute) and call.func.attr == "quiet"
-    ]
-    consumers = [
-        call
-        for call in calls
-        if isinstance(call.func, ast.Name) and call.func.id == "copy_local"
-    ]
+    quiet = [call for call in calls if isinstance(call.func, ast.Attribute) and call.func.attr == "quiet"]
+    consumers = [call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "copy_local"]
     assert len(quiet) == 1 and len(consumers) == 2
     assert all(call.lineno > quiet[0].lineno for call in consumers)
-    assert [
-        [arg.id for arg in call.args[:2]]
-        for call in sorted(consumers, key=lambda call: call.lineno)
-    ] == [["observed", "dst"], ["src", "replacement"]]
+    assert [[arg.id for arg in call.args[:2]] for call in sorted(consumers, key=lambda call: call.lineno)] == [
+        ["observed", "dst"],
+        ["src", "replacement"],
+    ]
 
 
 def test_e2e_factory_binds_dsl_modules_as_globals(monkeypatch):

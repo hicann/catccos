@@ -90,8 +90,7 @@ mlir::LogicalResult tla_dist::WaitUntilOp::verify()
 
 mlir::LogicalResult tla_dist::RmaBatchOp::verify()
 {
-    if (!getOperation()->getParentOfType<::tla::VectorOp>() ||
-        getOperation()->getParentOfType<::tla::VecFuncOp>())
+    if (!getOperation()->getParentOfType<::tla::VectorOp>() || getOperation()->getParentOfType<::tla::VecFuncOp>())
         return emitOpError("requires the scalar body of a tla.vector region");
     if (getOperation()->getParentOfType<RmaBatchOp>())
         return emitOpError("nested RMA batches are not supported");
@@ -99,46 +98,46 @@ mlir::LogicalResult tla_dist::RmaBatchOp::verify()
         return emitOpError("batch currently supports only UDMA");
     if (getMaxWqes() < 1 || getMaxWqes() > 32757)
         return emitOpError("max_wqes must be in [1, 32757]");
-    if (getBody().empty() || getBody().front().empty() ||
-        !mlir::isa<BatchEndOp>(getBody().front().back()))
+    if (getBody().empty() || getBody().front().empty() || !mlir::isa<BatchEndOp>(getBody().front().back()))
         return emitOpError("requires one normal batch_end terminator");
     if (getBody().front().getNumArguments() != 0)
         return emitOpError("batch entry must not have block arguments");
     bool put = false, get = false;
     auto walk = getBody().walk([&](mlir::Operation* op) {
-        if (mlir::isa<BatchPutNbiOp>(op)) put = true;
-        else if (mlir::isa<BatchGetNbiOp>(op)) get = true;
+        if (mlir::isa<BatchPutNbiOp>(op))
+            put = true;
+        else if (mlir::isa<BatchGetNbiOp>(op))
+            get = true;
         else if (mlir::isa<BatchEndOp>(op)) {
             if (op->getBlock() != &getBody().front()) {
                 op->emitOpError("batch_end must terminate its batch directly");
                 return mlir::WalkResult::interrupt();
             }
-        } else if (op->getName().getStringRef() == "tla.set_flag" ||
-                   op->getName().getStringRef() == "tla.wait_flag" ||
-                   op->getName().getStringRef() == "tla.flag" ||
-                   op->getName().getStringRef() == "tla.cross_flag" ||
-                   op->getName().getStringRef().starts_with("tla.cross_core_") ||
-                   op->getName().getStringRef().starts_with("tla.mutex") ||
-                   op->getName().getStringRef() == "tla.pipe_barrier" ||
-                   op->getName().getStringRef() == "tla.local_mem_bar" ||
-                   op->getName().getStringRef() == "tla.data_sync_barrier" ||
-                   op->getName().getStringRef() == "tla.arch.sync_threads" ||
-                   (op->getName().getDialectNamespace() == "hivm" &&
-                    (op->getName().getStringRef().contains("flag") ||
-                     op->getName().getStringRef().contains("bar") ||
-                     op->getName().getStringRef().contains("sync")))) {
+        } else if (
+            op->getName().getStringRef() == "tla.set_flag" || op->getName().getStringRef() == "tla.wait_flag" ||
+            op->getName().getStringRef() == "tla.flag" || op->getName().getStringRef() == "tla.cross_flag" ||
+            op->getName().getStringRef().starts_with("tla.cross_core_") ||
+            op->getName().getStringRef().starts_with("tla.mutex") ||
+            op->getName().getStringRef() == "tla.pipe_barrier" || op->getName().getStringRef() == "tla.local_mem_bar" ||
+            op->getName().getStringRef() == "tla.data_sync_barrier" ||
+            op->getName().getStringRef() == "tla.arch.sync_threads" ||
+            (op->getName().getDialectNamespace() == "hivm" &&
+             (op->getName().getStringRef().contains("flag") || op->getName().getStringRef().contains("bar") ||
+              op->getName().getStringRef().contains("sync")))) {
             op->emitOpError("synchronization is not supported inside RMA batch");
             return mlir::WalkResult::interrupt();
-        } else if (op->getName().getDialectNamespace() == "tla_dist" ||
-                   op->getName().getStringRef() == "func.return" ||
-                   op->getName().getDialectNamespace() == "cf") {
+        } else if (
+            op->getName().getDialectNamespace() == "tla_dist" || op->getName().getStringRef() == "func.return" ||
+            op->getName().getDialectNamespace() == "cf") {
             op->emitOpError("unsupported communication or exit inside RMA batch");
             return mlir::WalkResult::interrupt();
         }
         return mlir::WalkResult::advance();
     });
-    if (walk.wasInterrupted()) return mlir::failure();
-    if (put && get) return emitOpError("an RMA batch must use one direction");
+    if (walk.wasInterrupted())
+        return mlir::failure();
+    if (put && get)
+        return emitOpError("an RMA batch must use one direction");
     return mlir::success();
 }
 
@@ -154,6 +153,6 @@ mlir::LogicalResult verifyBatchCopy(mlir::Operation* op)
         return op->emitOpError("requires an enclosing RMA batch");
     return mlir::success();
 }
-}
+} // namespace
 mlir::LogicalResult tla_dist::BatchGetNbiOp::verify() { return verifyBatchCopy(getOperation()); }
 mlir::LogicalResult tla_dist::BatchPutNbiOp::verify() { return verifyBatchCopy(getOperation()); }

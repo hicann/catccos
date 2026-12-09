@@ -46,15 +46,16 @@ CATLASS_DEVICE void validateBatchQueue(int64_t pe, int64_t qp)
         return;
     }
     auto* device = aclshmemi_get_state();
-    if (!device || !device->is_aclshmem_initialized || !device->heap_base ||
-        device->npes <= 0 || pe < 0 || pe >= device->npes || pe == device->mype) {
-        aclshmemi_kernel_abort("RMA batch: uninitialized runtime or invalid WORLD PE=%lld\n", static_cast<long long>(pe));
+    if (!device || !device->is_aclshmem_initialized || !device->heap_base || device->npes <= 0 || pe < 0 ||
+        pe >= device->npes || pe == device->mype) {
+        aclshmemi_kernel_abort(
+            "RMA batch: uninitialized runtime or invalid WORLD PE=%lld\n", static_cast<long long>(pe));
         return;
     }
     // No PE/QP-indexed lookup may precede these release checks.
     auto* info = aclshmemi_udma_qp_info_fetch();
-    if (!info || !info->qp_num || qp < 0 || static_cast<uint64_t>(qp) >= info->qp_num ||
-        !info->direct.sq_ptr || !info->direct.scq_ptr || !info->direct.mem_ptr) {
+    if (!info || !info->qp_num || qp < 0 || static_cast<uint64_t>(qp) >= info->qp_num || !info->direct.sq_ptr ||
+        !info->direct.scq_ptr || !info->direct.mem_ptr) {
         aclshmemi_kernel_abort("RMA batch: uninitialized UDMA queues or invalid QP=%lld\n", static_cast<long long>(qp));
         return;
     }
@@ -64,8 +65,7 @@ CATLASS_DEVICE void beginBatch(
     UDMABatchState& state, __ubuf__ uint8_t* scratch, int64_t pe, int64_t qp, int32_t capacity, int32_t event)
 {
     validateBatchQueue(pe, qp);
-    if (capacity < 1 || capacity > 32757 || event < 0 || event >= 8 ||
-        (reinterpret_cast<uint64_t>(scratch) & 31)) {
+    if (capacity < 1 || capacity > 32757 || event < 0 || event >= 8 || (reinterpret_cast<uint64_t>(scratch) & 31)) {
         aclshmemi_kernel_abort("RMA batch: invalid capacity, scratch alignment or event\n");
         return;
     }
@@ -84,17 +84,17 @@ CATLASS_DEVICE void publishBatchTail(UDMABatchState& state)
     auto* src = reinterpret_cast<__gm__ uint8_t*>(state.tail_src);
     auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(state.scratch);
     if constexpr (Get && Submit)
-        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(dst, src, scratch, state.tail_bytes,
-            state.pe, state.qp, state.event, aclshmemx_submit_t{state.native});
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(
+            dst, src, scratch, state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_submit_t{state.native});
     else if constexpr (Get)
-        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(dst, src, scratch,
-            state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_defer_t{state.native});
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+            dst, src, scratch, state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_defer_t{state.native});
     else if constexpr (Submit)
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(dst, src, scratch, state.tail_bytes,
-            state.pe, state.qp, state.event, aclshmemx_submit_t{state.native});
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(
+            dst, src, scratch, state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_submit_t{state.native});
     else
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(dst, src, scratch,
-            state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_defer_t{state.native});
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+            dst, src, scratch, state.tail_bytes, state.pe, state.qp, state.event, aclshmemx_defer_t{state.native});
 }
 
 template <bool Get>
@@ -102,7 +102,8 @@ struct BatchSegment {
     UDMABatchState& state;
     CATLASS_DEVICE void operator()(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t bytes)
     {
-        if (state.has_tail) publishBatchTail<Get, false>(state);
+        if (state.has_tail)
+            publishBatchTail<Get, false>(state);
         state.tail_src = reinterpret_cast<uint64_t>(src);
         state.tail_dst = reinterpret_cast<uint64_t>(dst);
         state.tail_bytes = bytes;
@@ -117,7 +118,8 @@ struct BatchSegment {
 template <bool Get>
 CATLASS_DEVICE void endBatch(UDMABatchState& state)
 {
-    if (state.has_tail) publishBatchTail<Get, true>(state);
+    if (state.has_tail)
+        publishBatchTail<Get, true>(state);
     state.has_tail = 0;
 }
 #endif

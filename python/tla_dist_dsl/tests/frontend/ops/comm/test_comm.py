@@ -770,12 +770,8 @@ def test_wait_uint64_preserves_high_bit():
 @pytest.mark.parametrize("mode", ["get", "put"])
 def test_rma_batch_region_and_dynamic_loop(capacity, mode):
     @tla.kernel
-    def kernel(
-        dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, count: tla.Int32
-    ):
-        params = tla_dist.params.UDMARemoteCopyParams(
-            ub_workspace=workspace, event_id=2
-        )
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, count: tla.Int32):
+        params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=workspace, event_id=2)
         with tla.vector():
             with tla_dist.rma.batch(1, params, max_wqes=capacity) as batch:
                 for index in tla.range(count):
@@ -786,9 +782,7 @@ def test_rma_batch_region_and_dynamic_loop(capacity, mode):
                             batch.put_nbi(dst, src)
             tla_dist.quiet(1, params)
 
-    text = kernel.dump_mlir(
-        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(5))
-    )
+    text = kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(5)))
     assert '"tla_dist.rma_batch"' in text
     assert f'"tla_dist.batch_{mode}_nbi"' in text
     assert text.count('"tla_dist.batch_end"') == 1
@@ -817,18 +811,14 @@ def test_rma_batch_rejects_other_transports(params):
 def test_rma_batch_rejects_mixed_direction():
     @tla.kernel
     def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor):
-        params = tla_dist.params.UDMARemoteCopyParams(
-            ub_workspace=workspace, event_id=2
-        )
+        params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=workspace, event_id=2)
         with tla.vector():  # noqa: SIM117 - batch needs its own lexical with
             with tla_dist.rma.batch(1, params) as batch:
                 batch.put_nbi(dst, src)
                 batch.get_nbi(dst, src)
 
     with pytest.raises(TlaLoweringError, match="one direction"):
-        kernel.dump_mlir(
-            type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub))
-        )
+        kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub)))
 
 
 def test_rma_batch_mixed_request_dtypes():
@@ -840,9 +830,7 @@ def test_rma_batch_mixed_request_dtypes():
         src_bf: tla.Tensor,
         workspace: tla.Tensor,
     ):
-        params = tla_dist.params.UDMARemoteCopyParams(
-            ub_workspace=workspace, event_id=2
-        )
+        params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=workspace, event_id=2)
         with tla.vector():  # noqa: SIM117 - batch needs its own lexical with
             with tla_dist.rma.batch(1, params) as batch:
                 batch.put_nbi(dst, src)

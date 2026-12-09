@@ -119,9 +119,7 @@ def _build_nbi(
         raise TlaLoweringError(f"{operation_name}: atomic ADD requires a GM destination")
 
     if _batch_copy:
-        mlir_ir.Operation.create(
-            f"tla_dist.batch_{mode}_nbi", operands=[dst_value, src_value], loc=loc
-        )
+        mlir_ir.Operation.create(f"tla_dist.batch_{mode}_nbi", operands=[dst_value, src_value], loc=loc)
         return
 
     operands = [
@@ -218,9 +216,7 @@ class RmaBatch:
         from ._batch_scope import validate_caller_scope
 
         if self._used or _active_batch.get() is not None:
-            raise TlaLoweringError(
-                "nested or reused RMA batch scopes are not supported"
-            )
+            raise TlaLoweringError("nested or reused RMA batch scopes are not supported")
         validate_caller_scope(TlaLoweringError)
         # Snapshot the caller-owned mutable dataclass exactly once at entry.
         self._params = replace(self._params)
@@ -278,16 +274,12 @@ class RmaBatch:
         _build_nbi(dst, src, self._pe, self._params, mode, loc, _batch_copy=True)
 
     @dsl_user_op
-    def put_nbi(
-        self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None
-    ) -> None:
+    def put_nbi(self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None) -> None:
         """Enqueue one local-to-remote tile in this batch."""
         self._copy(dst, src, "put", loc)
 
     @dsl_user_op
-    def get_nbi(
-        self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None
-    ) -> None:
+    def get_nbi(self, dst: Tensor, src: Tensor, *, loc: mlir_ir.Location | None = None) -> None:
         """Enqueue one remote-to-local tile in this batch."""
         self._copy(dst, src, "get", loc)
 
@@ -309,10 +301,6 @@ def batch(
         raise TlaLoweringError("rma.batch requires UDMARemoteCopyParams")
     if params.atomic_mode != AtomicMode.NONE:
         raise TlaLoweringError("rma.batch does not support atomic operations")
-    if (
-        isinstance(max_wqes, bool)
-        or not isinstance(max_wqes, int)
-        or not 1 <= max_wqes <= 32757
-    ):
+    if isinstance(max_wqes, bool) or not isinstance(max_wqes, int) or not 1 <= max_wqes <= 32757:
         raise TlaLoweringError("max_wqes must be a compile-time integer in [1, 32757]")
     return RmaBatch(pe, params, max_wqes, loc)

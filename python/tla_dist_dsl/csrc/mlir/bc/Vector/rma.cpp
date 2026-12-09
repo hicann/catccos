@@ -185,17 +185,19 @@ REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_batch_begin(
     void* opaque, memref_t<__ubuf__ uint8_t, 1>* ub, int64_t pe, int64_t qp, int32_t capacity, int32_t event)
 {
-    beginBatch(*reinterpret_cast<UDMABatchState*>(opaque),
-        reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), pe, qp, capacity, event);
+    beginBatch(
+        *reinterpret_cast<UDMABatchState*>(opaque), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), pe, qp,
+        capacity, event);
 }
 
-#define REGISTER_BATCH_COPY(Name, Type, Get) \
-    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name( \
-        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, void* state, \
-        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst)) \
-    { \
-        forEachTileSegment<Type, 256ULL * 1024 * 1024>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), \
-            BatchSegment<Get>{*reinterpret_cast<UDMABatchState*>(state)}); \
+#define REGISTER_BATCH_COPY(Name, Type, Get)                                                             \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                    \
+        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, void* state, DESC_ABI_PARAMS(src), \
+        DESC_ABI_PARAMS(dst))                                                                            \
+    {                                                                                                    \
+        forEachTileSegment<Type, 256ULL * 1024 * 1024>(                                                  \
+            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst),                                          \
+            BatchSegment<Get>{*reinterpret_cast<UDMABatchState*>(state)});                               \
     }
 REGISTER_BATCH_COPY(shmem_udma_batch_get, float, true)
 REGISTER_BATCH_COPY(shmem_udma_batch_put, float, false)
@@ -211,7 +213,6 @@ REGISTER_BATCH_COPY(shmem_udma_batch_put_bfloat16_t, bfloat16_t, false)
 {
     endBatch<false>(*reinterpret_cast<UDMABatchState*>(state));
 }
-
 
 #define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \
