@@ -18,9 +18,10 @@ import pytest
 import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
+from catlass import tla
+
 from catccos import tla_dist
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-from catlass import tla
 
 MODULES = {
     transport: runpy.run_path(str(Path(__file__).parent / f"end_to_end/test_remote_copy_{transport}.py"))
@@ -134,12 +135,12 @@ def test_rma_batch_e2e_kernel_compiles(tmp_path, case):
     pytest.param(case, id=case.name) for case in BATCH_MODULE["iter_cases"]()
     if case.name.startswith(("completion/", "sparse/", "middle-empty/", "capacity/", "parallel-qp/", "long-short/", "large-segment/", "mixed-dtype/", "multi-pe/", "padded/"))
 ])
-def test_rma_batch_e2e_kernel_links(tmp_path, case):
-    from catccos.tla_dist import compiler as compiler_module
+def test_rma_batch_e2e_kernel_links(kernel_cache, case):
+    from catlass import execution
 
-    if resolve_tla_dist_compile() is None or compiler_module._execution._find_hivmc_a5() is None:
+    if resolve_tla_dist_compile() is None or execution._find_hivmc_a5() is None:
         pytest.skip("build the DSL compiler and configure CANN to link batch E2E")
-    artifact = tla_dist.compile(BATCH_KERNEL,
-        type_args=BATCH_MODULE["kernel_type_args"](case, 3 if case.multi_pe else 2),
-        arch_scope="aic.c310" if case.mixed else "aiv.c310", cache_dir=tmp_path)
+    artifact = tla_dist.compile(
+        BATCH_KERNEL, *BATCH_MODULE["kernel_type_args"](case, 3 if case.multi_pe else 2)
+    )
     assert artifact.kernel_binary_path.is_file()

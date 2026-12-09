@@ -573,9 +573,9 @@ LogicalResult expandRmaBatches(ModuleOp module, DenseMap<Operation*, Value>& bat
         {
             OpBuilder::InsertionGuard guard(rewriter);
             rewriter.setInsertionPointToStart(&function.getBody().front());
-            Value eight = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(8));
+            Value words = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(7));
             state = rewriter.create<LLVM::AllocaOp>(loc,
-                LLVM::LLVMPointerType::get(module.getContext()), rewriter.getI64Type(), eight, 8);
+                LLVM::LLVMPointerType::get(module.getContext()), rewriter.getI64Type(), words, 8);
         }
         SmallVector<Value> initArgs = {state, *scratch, batch.getPe(), batch.getQpIdx(),
             rewriter.create<arith::ConstantIntOp>(loc, batch.getMaxWqes(), 32),

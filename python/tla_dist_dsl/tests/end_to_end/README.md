@@ -193,54 +193,21 @@ PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 torchrun --standalone --nproc-per-node=4 tests/end_to_end/test_device_pe_queries.py
 ```
 
-### UDMA batch submission and independent completion
+## UDMA batch submission and independent completion
 
-`test_rma_batch_udma.py` uses the public `rma.batch` API. List/select cases with
-`--list` and `--case SUBSTRING`. The standalone script is excluded from ordinary
-pytest; `test_remote_copy_quiet_kernel.py` compiles every enumerated batch case
-and links representative cases without initializing SHMEM or an NPU.
+`test_rma_batch_udma.py` uses the public `rma.batch` API. List/select cases with `--list` and `--case SUBSTRING`. The standalone script is excluded from ordinary pytest; `test_remote_copy_quiet_kernel.py` compiles every enumerated batch case and links representative cases without initializing SHMEM or an NPU.
 
 ```bash
 python tests/end_to_end/test_rma_batch_udma.py --list
 ASCEND_RT_VISIBLE_DEVICES=0,1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 timeout --signal=TERM --kill-after=30s 420s torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_rma_batch_udma.py --case completion/
-# Replace the selector with sparse/, middle-empty/, capacity/, scope-reuse/,
-# long-short/, large-segment/, sq-wrap/ or cq-rounds/.
 ```
 
-`completion/get/` copies GET destinations into a separate observation tensor
-using MTE2/3 immediately after queue quiet. `completion/put/` overwrites the PUT
-source from a replacement tensor immediately after quiet; the remote destination
-must retain the original payload. Both cover BF16/FP32 and AIV/MIX. No device
-barrier or collective follows quiet in this kernel. Observation uses its own UB
-buffer and event ID 1, separate from UDMA event 0; MTE loads avoid scalar DCache
-reads. Host rank coordination happens after kernel execution. These are test
-entry points; actual completion/visibility is established only by device results.
+Other selectors include `sparse/`, `middle-empty/`, `capacity/`, `scope-reuse/`, `long-short/`, `large-segment/`, `sq-wrap/` and `cq-rounds/`.
 
-`sparse/` uses runtime modulus/phase operands to skip requests. `middle-empty/`
-inserts zero-size views between real tiles. `capacity/` exercises the omitted
-capacity argument and C=1/3/4/8; `scope-reuse/` reuses UB/event across three lexical
-scopes on one queue before one quiet. `padded/` uses different source/destination
-row strides. Every source/destination view has guard rows (ordinary cases) and
-padding, checked independently. Payload uses an address/rank/slot tag; adjacent
-BF16 raw words jointly encode the 32-bit address tag, avoiding short periodic
-patterns in stress cases. Tags explicitly reserve 27 address bits, 3 PE bits
-and 2 slot bits; the script supports at most eight PEs and rejects out-of-domain
-ranks, slots and addresses. FP32 word indices and BF16 pair indices for all
-current large cases fit the 27-bit address field. Signed zero and NaN use two
-explicit exception words and are checked as integers.
+`completion/get/` copies GET destinations into a separate observation tensor using MTE2/3 immediately after queue quiet. `completion/put/` overwrites the PUT source from a replacement tensor immediately after quiet; the remote destination must retain the original payload. Both cover BF16/FP32 and AIV/MIX. No device barrier or collective follows quiet in this kernel. Observation uses its own UB buffer and event ID 1, separate from UDMA event 0; MTE loads avoid scalar DCache reads. Host rank coordination happens after kernel execution. These are test entry points; actual completion/visibility is established only by device results.
 
-`long-short/` submits a 4 MiB+64 B request then a 16-element tail.
-`large-segment/` submits one 256 MiB+64 B logical request (two physical WQEs) then
-that short tail, and verifies the remaining guard columns. Large cases use a
-768 MiB symmetric heap; inactive secondary tensors stay small. Host preparation
-and comparison use bounded chunks. `sq-wrap/` sends 32770 physical requests;
-`cq-rounds/` uses 8193 requests ×12 rounds at C=3, requiring 32772 physical
-batches per direction. These request counts are pressure thresholds, not measured
-SQ/CQ state or CQE/doorbell observations.
+`sparse/` uses runtime modulus/phase operands to skip requests. `middle-empty/` inserts zero-size views between real tiles. `capacity/` exercises the omitted capacity argument and C=1/3/4/8; `scope-reuse/` reuses UB/event across three lexical scopes on one queue before one quiet. `padded/` uses different source/destination row strides. Every source/destination view has guard rows (ordinary cases) and padding, checked independently. Payload uses an address/rank/slot tag; adjacent BF16 raw words jointly encode the 32-bit address tag, avoiding short periodic patterns in stress cases. Tags explicitly reserve 27 address bits, 3 PE bits and 2 slot bits; the script supports at most eight PEs and rejects out-of-domain ranks, slots and addresses. FP32 word indices and BF16 pair indices for all current large cases fit the 27-bit address field. Signed zero and NaN use two explicit exception words and are checked as integers.
 
-`parallel-qp/` launches two blocks, with AIV block index 0/1 owning QP0/QP1 and
-disjoint payload rows. Before executing this selector, verify the actual SQ, CQ
-and queue-state addresses do not overlap; distinct QP numbers or Shared Jetty
-being disabled alone do not establish that condition. `multi-pe/` needs three
-ranks. Keep queue diagnostics, measured counts, performance and controlled error
-injection as separate evidence; no such results are implied by case enumeration.
+`long-short/` submits a 4 MiB + 64 Byte request then a 16-element tail. `large-segment/` submits one 256 MiB + 64 Byte logical request (two physical WQEs) then that short tail, and verifies the remaining guard columns. Large cases use a 768 MiB symmetric heap; inactive secondary tensors stay small. Host preparation and comparison use bounded chunks. `sq-wrap/` sends 32770 physical requests; `cq-rounds/` uses 8193 requests * 12 rounds at C=3, requiring 32772 physical batches per direction. These request counts are pressure thresholds, not measured SQ/CQ state or CQE/doorbell observations.
+
+`parallel-qp/` launches two blocks, with AIV block index 0/1 owning QP0/QP1 and disjoint payload rows. Before executing this selector, verify the actual SQ, CQ and queue-state addresses do not overlap; distinct QP numbers or Shared Jetty being disabled alone do not establish that condition. `multi-pe/` needs three ranks. Keep queue diagnostics, measured counts, performance and controlled error injection as separate evidence; no such results are implied by case enumeration.

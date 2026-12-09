@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """UDMA batch correctness; --list needs no native imports.
 
 Launch on an idle Ascend950 direct pair, or three ranks for multi-pe. Disable
@@ -426,7 +434,7 @@ def payload(torch, count, start, rank, bits, slot=0, special_start=0):
 
 def kernel_type_args(case, world=2):
     """The same fake arguments drive compile-only tests for every real case."""
-    from catccos import tla_dist as tla
+    from catlass import tla
 
     def tensor(dtype, rows, stride):
         return tla.make_fake_tensor(
@@ -466,9 +474,8 @@ def kernel_type_args(case, world=2):
 
 
 def run_case(runtime, kernel, case):
+    from catlass import tla
     from test_remote_copy_udma import _tensor
-
-    from catccos import tla_dist
 
     torch, shmem = runtime.torch, runtime.shmem
     peers = runtime.world_size - 1 if case.multi_pe else 1
@@ -548,12 +555,12 @@ def run_case(runtime, kernel, case):
                 (_tensor(runtime, observed, True), _tensor(runtime, replacement, True))
             )
             scalars = [
-                tla_dist.Int32(case.count),
-                tla_dist.Int32((runtime.rank + 1) % runtime.world_size),
-                tla_dist.Int32(runtime.rank),
-                tla_dist.Int32(runtime.world_size),
-                tla_dist.Int32(3),
-                tla_dist.Int32(1),
+                tla.Int32(case.count),
+                tla.Int32((runtime.rank + 1) % runtime.world_size),
+                tla.Int32(runtime.rank),
+                tla.Int32(runtime.world_size),
+                tla.Int32(3),
+                tla.Int32(1),
             ]
         except Exception as exc:  # noqa: BLE001 - gather preparation failures on every rank
             preparation_error = (
@@ -565,7 +572,6 @@ def run_case(runtime, kernel, case):
             *arguments,
             *scalars,
             case,
-            arch_scope="aic.c310" if case.mixed else "aiv.c310",
         )
         runtime.launch(
             artifact, *arguments, *scalars, block_num=2 if case.parallel else 1

@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """Host checks of lexical policy and the real C++ batch algorithm.
 
 These do not establish CANN compilation or NPU completion correctness.
@@ -134,7 +142,7 @@ int main() {
             assert(trace[i].get==bool(get));
             assert(trace[i].submit==((i+1)%capacity==0||i==n-1));
         }
-        assert(s.closed && !s.has_tail && s.native.pending_count==0 && s.native.reserved==0);
+        assert(!s.has_tail && s.native.pending_count==0 && s.native.reserved==0);
     }
     for(int64_t pe : {-1LL,0LL,3LL,4294967297LL}) {
         try { validateBatchQueue(pe,0); assert(false); } catch(const std::runtime_error&) {}

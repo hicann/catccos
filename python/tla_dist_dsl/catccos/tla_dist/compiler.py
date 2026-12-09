@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from catlass import execution
+from catlass._mlir import ir
 from catlass.base_dsl import BaseDSL
 from catlass.base_dsl.compiler import bind_compile_call
-from catlass._mlir import ir
 from catlass.base_dsl.jit_executor import JitCompiledFunction
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 

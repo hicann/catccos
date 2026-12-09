@@ -877,3 +877,22 @@ def test_rma_batch_capture_requires_its_real_tensor_resource():
     batch = tla_dist.rma.batch(1, tla_dist.params.UDMARemoteCopyParams())
     with pytest.raises(TlaCoreAPIError, match="Only tla handles"):
         _reject_host_captures(("batch",), (batch,), "range")
+
+
+def test_rma_batch_compile_validates_source_before_shared_pipeline(monkeypatch):
+    from catccos.tla_dist import compiler
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor):
+        params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=workspace)
+        with tla.vector():  # noqa: SIM117 - batch needs its own lexical with
+            with tla_dist.rma.batch(1, params) as batch:
+                batch.put_nbi(dst, src)
+                return
+
+    def unexpected_lowering(*args):
+        pytest.fail("invalid batch source reached the shared compilation pipeline")
+
+    monkeypatch.setattr(compiler, "_compile_fusion", unexpected_lowering)
+    with pytest.raises(TlaLoweringError, match="return"):
+        tla_dist.compile(kernel, _tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub))
