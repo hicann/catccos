@@ -380,6 +380,22 @@ public:
 };
 
 template <typename Op>
+class LowerPeQueryPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rewriter) const override
+    {
+        auto module = op->template getParentOfType<ModuleOp>();
+        auto name = "tla_dist_" + op->getName().stripDialect().str();
+        SmallVector<Type> inputs(op->getOperandTypes());
+        auto callee = getOrCreateAivRuntimeCall(module, name, inputs, {rewriter.getI32Type()});
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, op->getOperands());
+        return success();
+    }
+};
+
+template <typename Op>
 class LowerSignalOrWaitPattern final : public OpRewritePattern<Op> {
 public:
     using OpRewritePattern<Op>::OpRewritePattern;
@@ -429,9 +445,13 @@ public:
                 function->setAttr(kCommKernelAttr, UnitAttr::get(&getContext()));
         }
         ConversionTarget target(getContext());
+        target.addIllegalOp<MyPeOp, NPesOp, TeamMyPeOp, TeamNPesOp>();
         target.addIllegalOp<ShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
         target.addLegalOp<::tla::PtrToIntOp, ::tla::IntToPtrOp, func::CallOp>();
         RewritePatternSet patterns(&getContext());
+        patterns.add<
+            LowerPeQueryPattern<MyPeOp>, LowerPeQueryPattern<NPesOp>, LowerPeQueryPattern<TeamMyPeOp>,
+            LowerPeQueryPattern<TeamNPesOp>>(&getContext());
         patterns.add<LowerShmemPtrPattern>(&getContext());
         patterns.add<
             LowerSignalOrWaitPattern<SignalOp>, LowerSignalOrWaitPattern<SignalWaitOp>,

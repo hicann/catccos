@@ -32,6 +32,13 @@ mlir::LogicalResult tla_dist::ShmemPtrOp::verify()
 
 namespace {
 
+mlir::LogicalResult verifyPeQuery(mlir::Operation* op)
+{
+    if (!op->getParentOfType<tla::VectorOp>() || op->getParentOfType<tla::VecFuncOp>())
+        return op->emitOpError("requires the scalar body of a tla.vector region");
+    return mlir::success();
+}
+
 mlir::LogicalResult verifySignalOrWait(mlir::Operation* op, tla::PtrType ptrType, mlir::Type valueType, bool signal)
 {
     if (!op->getParentOfType<tla::VectorOp>() || op->getParentOfType<tla::VecFuncOp>())
@@ -52,6 +59,14 @@ mlir::LogicalResult verifySignalOrWait(mlir::Operation* op, tla::PtrType ptrType
 }
 
 } // namespace
+
+mlir::LogicalResult tla_dist::MyPeOp::verify() { return verifyPeQuery(getOperation()); }
+
+mlir::LogicalResult tla_dist::NPesOp::verify() { return verifyPeQuery(getOperation()); }
+
+mlir::LogicalResult tla_dist::TeamMyPeOp::verify() { return verifyPeQuery(getOperation()); }
+
+mlir::LogicalResult tla_dist::TeamNPesOp::verify() { return verifyPeQuery(getOperation()); }
 
 mlir::LogicalResult tla_dist::SignalOp::verify()
 {

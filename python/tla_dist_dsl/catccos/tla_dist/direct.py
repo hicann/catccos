@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Device communication completion operations."""
+"""Device PE queries and communication completion operations."""
 
 from __future__ import annotations
 
@@ -59,12 +59,50 @@ __all__ = [
     *ComparisonType.__members__,
     "SignalOp",
     *SignalOp.__members__,
+    "my_pe",
+    "n_pes",
+    "team_my_pe",
+    "team_n_pes",
     "quiet",
     "signal_op",
     "signal_wait",
     "wait",
     "wait_op",
 ]
+
+
+def _pe_query(name, *teams, loc):
+    _core._require_frontend_state(name)
+    _runtime._require_enclosing_region(name, "vector")
+    if _runtime._has_enclosing_region("vec.func"):
+        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
+    operands = [_as_integer_value(team, 32, loc=loc) for team in teams]
+    op = _create_dist_op(name, operands=operands, results=[mlir_ir.IntegerType.get_signless(32)], loc=loc)
+    return Int32(op.results[0])
+
+
+@dsl_user_op
+def my_pe(*, loc=None) -> Int32:
+    """Return the calling PE's WORLD rank."""
+    return _pe_query("tla_dist.my_pe", loc=loc)
+
+
+@dsl_user_op
+def n_pes(*, loc=None) -> Int32:
+    """Return the number of PEs in WORLD."""
+    return _pe_query("tla_dist.n_pes", loc=loc)
+
+
+@dsl_user_op
+def team_my_pe(team: IndexLike, *, loc=None) -> Int32:
+    """Return the calling PE's rank in team, or -1 for ACLSHMEM_TEAM_INVALID."""
+    return _pe_query("tla_dist.team_my_pe", team, loc=loc)
+
+
+@dsl_user_op
+def team_n_pes(team: IndexLike, *, loc=None) -> Int32:
+    """Return the number of PEs in team, or -1 for ACLSHMEM_TEAM_INVALID."""
+    return _pe_query("tla_dist.team_n_pes", team, loc=loc)
 
 
 @dsl_user_op

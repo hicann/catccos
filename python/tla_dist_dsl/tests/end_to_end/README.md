@@ -182,3 +182,13 @@ RDMA/UDMA tests use `ShmemRuntime(..., qp_num=2)`. The `multi-qp/` cases
 run two AIVs against the same PE, using sub-block indices 0 and 1 as their
 QPs and checking both destination tiles. These cover GET and PUT with separate queue indices.
 Submission and quiet share the same transport-specific parameters. Other cases use QP 0.
+
+## Device PE queries
+
+On four available Ascend 950 NPUs, run the following from `python/tla_dist_dsl`.
+Both AIV and MIX kernels check WORLD, INVALID, and the team containing WORLD ranks 1 and 3.
+
+```bash
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 torchrun --standalone --nproc-per-node=4 tests/end_to_end/test_device_pe_queries.py
+```

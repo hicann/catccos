@@ -60,6 +60,11 @@ a Python integer or an integer computed in the kernel, such as
   the team handle as their sole positional argument. UDMA provides per-PE
   and per-QP quiet. The collective transports are `auto`, `rdma`, and
   (for sync only) `mte`.
+- `direct.my_pe()` and `direct.n_pes()` return the calling PE's WORLD rank and the WORLD size.
+  `direct.team_my_pe(team)` and `direct.team_n_pes(team)` return the rank and size within a live
+  SHMEM team, or `-1` for `ACLSHMEM_TEAM_INVALID`. All four read initialized SHMEM state and
+  return a runtime `tla.Int32` without synchronization. Use them in the scalar body of
+  `tla.vector()` in AIV kernels or the AIV side of MIX kernels.
 - `direct.signal_op(signal_var, signal_val, signal_op, pe)` updates a symmetric Int32 GM word
   on the PE. For `signal_op`, pass `tla_dist.SignalOp.SIGNAL_SET` to write the value or
   `tla_dist.SignalOp.SIGNAL_ADD` to add it. Both enum members are also exported

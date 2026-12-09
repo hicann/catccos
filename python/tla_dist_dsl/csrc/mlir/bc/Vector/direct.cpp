@@ -15,6 +15,14 @@ extern "C" {
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
 
+[aicore] __attribute__((always_inline)) int32_t tla_dist_my_pe() { return aclshmem_my_pe(); }
+
+[aicore] __attribute__((always_inline)) int32_t tla_dist_n_pes() { return aclshmem_n_pes(); }
+
+[aicore] __attribute__((always_inline)) int32_t tla_dist_team_my_pe(int32_t team) { return aclshmem_team_my_pe(team); }
+
+[aicore] __attribute__((always_inline)) int32_t tla_dist_team_n_pes(int32_t team) { return aclshmem_team_n_pes(team); }
+
 #if TLA_DIST_ENABLE_RDMA
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_quiet(
     int32_t pe, int32_t qp_idx, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t event)

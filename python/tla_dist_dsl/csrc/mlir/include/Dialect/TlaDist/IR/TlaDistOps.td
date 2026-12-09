@@ -26,6 +26,17 @@ def TlaDist_ShmemPtrOp : TlaDist_Op<"shmem_ptr", [MemoryEffects<[MemRead]>]> {
   let hasVerifier = 1;
 }
 
+class TlaDist_PeQuery<string name, dag args> : TlaDist_Op<name, [MemoryEffects<[MemRead]>]> {
+  let arguments = args;
+  let results = (outs I32:$value);
+  let hasVerifier = 1;
+}
+
+def TlaDist_MyPeOp : TlaDist_PeQuery<"my_pe", (ins)>;
+def TlaDist_NPesOp : TlaDist_PeQuery<"n_pes", (ins)>;
+def TlaDist_TeamMyPeOp : TlaDist_PeQuery<"team_my_pe", (ins I32:$team)>;
+def TlaDist_TeamNPesOp : TlaDist_PeQuery<"team_n_pes", (ins I32:$team)>;
+
 class TlaDist_NbiOp<string mnemonic>
     : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead, MemWrite]>]> {
   let arguments = (ins AnyType:$dst, AnyType:$src, I32:$pe, I32:$qp_idx,
