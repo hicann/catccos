@@ -867,3 +867,13 @@ def test_rma_batch_preserves_dynamic_queue_width_and_rejects_large_constants(que
 
     with pytest.raises(TlaLoweringError, match="outside the Int32"):
         _batch_queue_operand(2**32 + 1, queue_name, None)
+
+
+def test_rma_batch_capture_requires_its_real_tensor_resource():
+    from catlass.tla_ast_decorators import _reject_host_captures
+
+    # A dataclass by itself does not bypass Catlass's host-effect guard. The
+    # positive dynamic-loop tests above carry the actual UB tensor resource.
+    batch = tla_dist.rma.batch(1, tla_dist.params.UDMARemoteCopyParams())
+    with pytest.raises(TlaCoreAPIError, match="Only tla handles"):
+        _reject_host_captures(("batch",), (batch,), "range")

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from catlass import core_api as _core
 from catlass import runtime as _runtime
@@ -193,8 +193,20 @@ def _batch_queue_operand(value, name, loc):
     return _as_integer_value(value, 64, loc=loc)
 
 
+@dataclass(init=False, repr=False, eq=False)
 class RmaBatch:
-    """Build-time handle for one lexical RMA submission scope."""
+    """Build-time owner of one lexical batch's actual device resources.
+
+    Catlass accepts structured captures that contain a TLA tensor handle.
+    Declaring the captured resources exposes the real params.ub_workspace
+    tensor to that protocol; methods emit IR rather than execute transfers
+    during tracing. Runtime pending state remains in the private device slot.
+    """
+
+    _pe: IndexLike
+    _params: UDMARemoteCopyParams
+    _max_wqes: int
+    _loc: mlir_ir.Location | None
 
     def __init__(self, pe, params, max_wqes, loc):
         self._pe, self._params, self._max_wqes, self._loc = pe, params, max_wqes, loc

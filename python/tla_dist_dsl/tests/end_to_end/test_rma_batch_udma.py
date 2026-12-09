@@ -286,16 +286,24 @@ def make_kernel():
                                                             other_dst, other_src
                                                         )
                                         if tla.const_expr(case.empty_tail):
-                                            coord = tla.make_coord(count, 0)
+                                            empty_coord = tla.make_coord(count, 0)
                                             if tla.const_expr(case.mode == "get"):
                                                 batch.get_nbi(
-                                                    tla.tile_view(dst, shape, coord),
-                                                    tla.tile_view(src, shape, coord),
+                                                    tla.tile_view(
+                                                        dst, shape, empty_coord
+                                                    ),
+                                                    tla.tile_view(
+                                                        src, shape, empty_coord
+                                                    ),
                                                 )
                                             else:
                                                 batch.put_nbi(
-                                                    tla.tile_view(dst, shape, coord),
-                                                    tla.tile_view(src, shape, coord),
+                                                    tla.tile_view(
+                                                        dst, shape, empty_coord
+                                                    ),
+                                                    tla.tile_view(
+                                                        src, shape, empty_coord
+                                                    ),
                                                 )
                                         if tla.const_expr(case.long_short):
                                             small = tla.make_shape(1, 16)
@@ -310,11 +318,13 @@ def make_kernel():
                                                     tla.tile_view(dst, small, tail),
                                                     tla.tile_view(src, small, tail),
                                                 )
-                        for p in tla.range(peers):
-                            selected = p + 1 if case.multi_pe else peer
-                            for q in tla.range(first_q, end_q):
-                                params = tla_dist.params.UDMARemoteCopyParams(qp_idx=q)
-                                tla_dist.quiet(selected, params)
+                        for wait_peer in tla.range(peers):
+                            wait_target = wait_peer + 1 if case.multi_pe else peer
+                            for wait_qp in tla.range(first_q, end_q):
+                                wait_params = tla_dist.params.UDMARemoteCopyParams(
+                                    qp_idx=wait_qp
+                                )
+                                tla_dist.quiet(wait_target, wait_params)
                         # No barrier/collective intervenes here or follows these
                         # observations. Parallel AIVs touch disjoint queue rows.
                         first = (
