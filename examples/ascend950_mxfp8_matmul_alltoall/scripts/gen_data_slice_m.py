@@ -1,7 +1,7 @@
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This file is a part of the CANN Open Software.
-# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -12,7 +12,7 @@ import argparse
 import torch
 import math
 from typing import Tuple
-import numpy as np
+
 
 def tensor_to_file(tensor, file_name):
     if tensor.dtype == torch.bfloat16:
@@ -31,15 +31,7 @@ class MXFP8MatrixQuantizer:
     4. Output quantized matrix and scale matrix
     """
 
-    DATA_FORMATS = {
-        'E4M3': {
-            'exp_bits': 4,
-            'mantissa_bits': 3,
-            'bias': 7,
-            'max_value': 448.0,
-            'min_value': -448.0
-        }
-    }
+    DATA_FORMATS = {'E4M3': {'exp_bits': 4, 'mantissa_bits': 3, 'bias': 7, 'max_value': 448.0, 'min_value': -448.0}}
 
     SCALE_FORMAT = {
         'name': 'FP8_E8M0FNU',
@@ -51,7 +43,7 @@ class MXFP8MatrixQuantizer:
         'max_value': 2**127,
         'min_value': 2**-128,
         'signed': False,
-        'allow_zero': True
+        'allow_zero': True,
     }
 
     def __init__(self, data_format: str = 'E4M3', axis: int = 1, block_size: int = 32, epsilon: float = 1e-12):
@@ -114,7 +106,7 @@ class MXFP8MatrixQuantizer:
 
         exp = int(math.floor(log2_scale))
         exp = max(self.SCALE_FORMAT['min_exp'], min(exp, self.SCALE_FORMAT['max_exp']))
-        scale = 2.0 ** exp
+        scale = 2.0**exp
         return scale, exp
 
     def _quantize_to_fp8(self, data: torch.Tensor) -> torch.Tensor:
@@ -316,10 +308,7 @@ def gen_matmul_alltoall_data():
 
         tensor_to_file(golden_j, os.path.join(data_dir, f"golden_{j}.bin"))
 
-    print(
-        f"Generated MXFP8 MatMul+AllToAll data: M={M}, N={N}, K={K}, "
-        f"rank_size={rank_size}, chunk={chunk}"
-    )
+    print(f"Generated MXFP8 MatMul+AllToAll data: M={M}, N={N}, K={K}, rank_size={rank_size}, chunk={chunk}")
     print(f"Data directory: {data_dir}")
 
 

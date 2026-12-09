@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 import sys
 import pandas as pd
 import json
@@ -25,24 +33,29 @@ TRACE_COLOR_MAP = {
     "AIV": "thread_state_uninterruptible",
 }
 
+
 def parse_event_name(column):
     """从列名解析事件名称"""
     for suffix in ['_start(us)', '_end(us)', '_duration(us)', '_start_cycle', '_end_cycle', '_duration_us']:
         if column.endswith(suffix):
-            return column[:-len(suffix)]
+            return column[: -len(suffix)]
     return None
+
 
 def is_cycle_column(col):
     """判断是否为 cycle 列"""
     return '_start_cycle' in col or '_end_cycle' in col
 
+
 def to_number(value, default=0.0):
     value = pd.to_numeric(value, errors='coerce')
     return default if pd.isna(value) else float(value)
 
+
 def timeline_label(event_name):
     """AIV_RS_0 -> AIV_RS, AIC_12 -> AIC"""
     return re.sub(r'_\d+$', '', event_name)
+
 
 def color_for_event(event_name):
     label = timeline_label(event_name)
@@ -54,6 +67,7 @@ def color_for_event(event_name):
     TRACE_COLOR_MAP[label] = extra_palette[color_idx]
     return TRACE_COLOR_MAP[label]
 
+
 def lane_name(core_type, sub_id):
     core_type = str(core_type).strip()
     if core_type == "AIC":
@@ -62,8 +76,10 @@ def lane_name(core_type, sub_id):
         return f"AIV_{int(sub_id)}"
     return f"{core_type}_{int(sub_id)}"
 
+
 def lane_tid(group_id, core_type, sub_id):
     return f"group_{int(group_id)}_{lane_name(core_type, sub_id)}"
+
 
 def lane_sort_key(group_id, core_type, sub_id):
     core_type = str(core_type).strip()
@@ -74,6 +90,7 @@ def lane_sort_key(group_id, core_type, sub_id):
     else:
         lane_idx = 100 + int(sub_id)
     return int(group_id) * 100 + lane_idx
+
 
 def find_base_start_cycle(df):
     """以 raw timeline CSV 中所有正数 start_cycle 的最小值作为 0 点"""
@@ -92,23 +109,21 @@ def find_base_start_cycle(df):
 
     return base_cycle
 
+
 def build_lane_metadata(df, pid):
     """固定 Chrome Tracing lane 顺序：group0 AIC, AIV0, AIV1, group1 ..."""
-    metadata = [{
-        "ph": "M",
-        "pid": pid,
-        "name": "process_name",
-        "args": {"name": str(pid)}
-    }]
+    metadata = [{"ph": "M", "pid": pid, "name": "process_name", "args": {"name": str(pid)}}]
 
     group_ids = sorted(int(g) for g in pd.to_numeric(df['group_id'], errors='coerce').dropna().unique())
     lanes = []
     for group_id in group_ids:
-        lanes.extend([
-            (group_id, "AIC", 0),
-            (group_id, "AIV", 0),
-            (group_id, "AIV", 1),
-        ])
+        lanes.extend(
+            [
+                (group_id, "AIC", 0),
+                (group_id, "AIV", 0),
+                (group_id, "AIV", 1),
+            ]
+        )
 
     seen = set(lanes)
     for _, row in df.iterrows():
@@ -123,22 +138,21 @@ def build_lane_metadata(df, pid):
     for group_id, core_type, sub_id in sorted(lanes, key=lambda item: lane_sort_key(*item)):
         tid = lane_tid(group_id, core_type, sub_id)
         sort_idx = lane_sort_key(group_id, core_type, sub_id)
-        metadata.append({
-            "ph": "M",
-            "pid": pid,
-            "tid": tid,
-            "name": "thread_name",
-            "args": {"name": f"group {group_id} {lane_name(core_type, sub_id)}"}
-        })
-        metadata.append({
-            "ph": "M",
-            "pid": pid,
-            "tid": tid,
-            "name": "thread_sort_index",
-            "args": {"sort_index": sort_idx}
-        })
+        metadata.append(
+            {
+                "ph": "M",
+                "pid": pid,
+                "tid": tid,
+                "name": "thread_name",
+                "args": {"name": f"group {group_id} {lane_name(core_type, sub_id)}"},
+            }
+        )
+        metadata.append(
+            {"ph": "M", "pid": pid, "tid": tid, "name": "thread_sort_index", "args": {"sort_index": sort_idx}}
+        )
 
     return metadata
+
 
 def collect_events_from_row(row, group_id, base_cycle):
     """从一行数据中收集所有事件及其时间信息（严格屏蔽干扰事件）"""
@@ -151,7 +165,7 @@ def collect_events_from_row(row, group_id, base_cycle):
             event_name = parse_event_name(col)
             if event_name is None:
                 continue
-            
+
             if not (event_name.startswith('AIC') or event_name.startswith('AIV')):
                 continue
 
@@ -182,18 +196,21 @@ def collect_events_from_row(row, group_id, base_cycle):
                 start_time = start_value
 
             if start_time >= 0 and duration > 0:
-                events.append({
-                    'name': event_name,
-                    'start': start_time,
-                    'start_cycle': start_cycle,
-                    'end_cycle': end_cycle,
-                    'duration': duration,
-                    'core_type': core_type,
-                    'sub_id': sub_id,
-                    'group_id': group_id
-                })
+                events.append(
+                    {
+                        'name': event_name,
+                        'start': start_time,
+                        'start_cycle': start_cycle,
+                        'end_cycle': end_cycle,
+                        'duration': duration,
+                        'core_type': core_type,
+                        'sub_id': sub_id,
+                        'group_id': group_id,
+                    }
+                )
 
     return events
+
 
 def generate_timestamp_timeline_json(csv_path, output_json_path, op_name="unknown_op"):
     """完全基于原始时间戳生成时间线，不按流水线 step 重排"""
@@ -224,26 +241,35 @@ def generate_timestamp_timeline_json(csv_path, output_json_path, op_name="unknow
     if len(all_events) == 0:
         print("  [WARNING] 未收集到任何流水线事件！")
     else:
-        for e in sorted(all_events, key=lambda item: (lane_sort_key(item['group_id'], item['core_type'], item['sub_id']), item['start'], item['name'])):
+        for e in sorted(
+            all_events,
+            key=lambda item: (
+                lane_sort_key(item['group_id'], item['core_type'], item['sub_id']),
+                item['start'],
+                item['name'],
+            ),
+        ):
             tid = lane_tid(e['group_id'], e['core_type'], e['sub_id'])
-            final_json.append({
-                "ph": "X",
-                "cat": f"{e['core_type'].lower()}_event",
-                "pid": pid,
-                "tid": tid,
-                "name": e['name'],
-                "ts": round(e['start'], 6),
-                "dur": round(e['duration'], 6),
-                "cname": color_for_event(e['name']),
-                "args": {
-                    "group_id": int(e['group_id']),
-                    "core_type": str(e['core_type']).strip(),
-                    "sub_group_id": int(e['sub_id']),
-                    "start_cycle": e['start_cycle'],
-                    "end_cycle": e['end_cycle'],
-                    "label": timeline_label(e['name']),
+            final_json.append(
+                {
+                    "ph": "X",
+                    "cat": f"{e['core_type'].lower()}_event",
+                    "pid": pid,
+                    "tid": tid,
+                    "name": e['name'],
+                    "ts": round(e['start'], 6),
+                    "dur": round(e['duration'], 6),
+                    "cname": color_for_event(e['name']),
+                    "args": {
+                        "group_id": int(e['group_id']),
+                        "core_type": str(e['core_type']).strip(),
+                        "sub_group_id": int(e['sub_id']),
+                        "start_cycle": e['start_cycle'],
+                        "end_cycle": e['end_cycle'],
+                        "label": timeline_label(e['name']),
+                    },
                 }
-            })
+            )
 
         print(f"  [Timeline] 基准 start_cycle: {base_cycle}")
         print(f"  生成 {len(all_events)} 个真实时间戳流水线事件")
@@ -251,6 +277,7 @@ def generate_timestamp_timeline_json(csv_path, output_json_path, op_name="unknow
     with open(output_json_path, 'w', encoding='utf-8') as f:
         json.dump(final_json, f, indent=2, ensure_ascii=False, allow_nan=False)
     print(f"  输出: {output_json_path}\n")
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
@@ -276,16 +303,14 @@ if __name__ == "__main__":
             # 生成干净漂亮的输出文件名
             json_name = f"{match.group(1) if match else csv_path.stem}_{CURRENT_OP_NAME}_timeline.json"
             json_path = base_dir / json_name
-            
+
             print(f"-> 正在处理: {csv_path.name}")
             # 调用真实时间戳时间线生成器
             generate_timestamp_timeline_json(
-                csv_path=str(csv_path), 
-                output_json_path=str(json_path), 
-                op_name=CURRENT_OP_NAME
+                csv_path=str(csv_path), output_json_path=str(json_path), op_name=CURRENT_OP_NAME
             )
             processed_count += 1
-            
+
     if processed_count == 0:
         print("[WARNING] 没有在 data/ 目录下找到 timer_*_timeline.csv 文件。请检查上游输出。")
     else:

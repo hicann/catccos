@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """
 CommSwizzle Communication Scheduling Algorithm - Parallel Core Animation
 
@@ -12,20 +20,21 @@ Usage:
 
 import numpy as np
 import matplotlib
+
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 import matplotlib.patches as patches
 
 # ============ Configurable Parameters ============
-GRID_ROW = 4             # gridShape.row
-GRID_COL = 4             # gridShape.column
-GRID_RANK = 4            # gridShape.rank
-CORE_SPLIT_ROW = 12      # coreSplit.row  (data-dim parallelism)
-CORE_SPLIT_COL = 1       # coreSplit.column (rank-dim parallelism)
-SWIZZLE_DIRECTION = 0    # 0: row-major swizzle
+GRID_ROW = 4  # gridShape.row
+GRID_COL = 4  # gridShape.column
+GRID_RANK = 4  # gridShape.rank
+CORE_SPLIT_ROW = 12  # coreSplit.row  (data-dim parallelism)
+CORE_SPLIT_COL = 1  # coreSplit.column (rank-dim parallelism)
+SWIZZLE_DIRECTION = 0  # 0: row-major swizzle
 IS_DETERMINISTIC = True  # deterministic
-IS_RANK_SHIFT = True     # only for simulating
+IS_RANK_SHIFT = True  # only for simulating
 # ==================================================
 
 N_DATA = GRID_ROW * GRID_COL
@@ -117,9 +126,14 @@ def main():
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor='#1a1a2e')
 
     det_tag = '  DETERMINISTIC' if IS_DETERMINISTIC else ''
-    fig.suptitle(f'CommSwizzle  grid=({GRID_ROW},{GRID_COL},{GRID_RANK})  '
-                 f'coreSplit=({CORE_SPLIT_ROW},{CORE_SPLIT_COL}){det_tag}',
-                 fontsize=12, fontweight='bold', color='white', y=0.97)
+    fig.suptitle(
+        f'CommSwizzle  grid=({GRID_ROW},{GRID_COL},{GRID_RANK})  '
+        f'coreSplit=({CORE_SPLIT_ROW},{CORE_SPLIT_COL}){det_tag}',
+        fontsize=12,
+        fontweight='bold',
+        color='white',
+        y=0.97,
+    )
 
     cell_core = np.full((N_DATA, GRID_RANK), -1, dtype=int)
     cell_step = np.full((N_DATA, GRID_RANK), -1, dtype=int)
@@ -157,29 +171,43 @@ def main():
                     alpha = 1.0 if is_cur else 0.45
                     color = core_colors[cid]
                     rect = patches.FancyBboxPatch(
-                        (cx - BOX_W/2, cy - BOX_H/2), BOX_W, BOX_H,
+                        (cx - BOX_W / 2, cy - BOX_H / 2),
+                        BOX_W,
+                        BOX_H,
                         boxstyle="round,pad=0.02",
                         facecolor=(*matplotlib.colors.to_rgb(color), alpha),
                         edgecolor='white' if is_cur else 'gray',
-                        linewidth=2.0 if is_cur else 0.5
+                        linewidth=2.0 if is_cur else 0.5,
                     )
                     ax.add_patch(rect)
                     sid = cell_step[d, r]
-                    ax.text(cx, cy, f'C{cid} S{sid}', ha='center', va='center',
-                            color='white', fontsize=12, fontweight='bold')
+                    ax.text(
+                        cx,
+                        cy,
+                        f'C{cid} S{sid}',
+                        ha='center',
+                        va='center',
+                        color='white',
+                        fontsize=12,
+                        fontweight='bold',
+                    )
                 else:
                     rect = patches.FancyBboxPatch(
-                        (cx - BOX_W/2, cy - BOX_H/2), BOX_W, BOX_H,
+                        (cx - BOX_W / 2, cy - BOX_H / 2),
+                        BOX_W,
+                        BOX_H,
                         boxstyle="round,pad=0.02",
                         facecolor=(0.2, 0.2, 0.3, 0.3),
-                        edgecolor='gray', linewidth=0.5, linestyle='--'
+                        edgecolor='gray',
+                        linewidth=0.5,
+                        linestyle='--',
                     )
                     ax.add_patch(rect)
 
         x_max = (GRID_RANK - 1) * x_step
         y_max = (N_DATA - 1) * y_step
-        ax.set_xlim(-BOX_W/2 - 0.1, x_max + BOX_W/2 + 0.1)
-        ax.set_ylim(y_max + BOX_H/2 + 0.1, -BOX_H/2 - 0.1)
+        ax.set_xlim(-BOX_W / 2 - 0.1, x_max + BOX_W / 2 + 0.1)
+        ax.set_ylim(y_max + BOX_H / 2 + 0.1, -BOX_H / 2 - 0.1)
         ax.set_xticks([r * x_step for r in range(GRID_RANK)])
         ax.set_xticklabels([f'r{i}' for i in range(GRID_RANK)], color='white', fontsize=9)
         ax.set_yticks([d * y_step for d in range(N_DATA)])
@@ -197,32 +225,35 @@ def main():
             tasks_str = ' '.join([f'C{c}:(d{d},r{r})' for c, d, r in current_tasks])
             if len(tasks_str) > 100:
                 tasks_str = tasks_str[:97] + '...'
-            info = f'Step {step}/{num_steps-1}: {tasks_str}'
+            info = f'Step {step}/{num_steps - 1}: {tasks_str}'
         else:
             info = f'Done! {num_steps} steps x {NUM_CORES} cores = {total_iters} iters'
 
-        txt = fig.text(0.5, 0.02, info, ha='center', va='center',
-                       fontsize=7, color='#0f3460', fontweight='bold',
-                       bbox=dict(boxstyle='round,pad=0.4', facecolor='#e8e8e8',
-                                 edgecolor='#0f3460', alpha=0.95))
+        txt = fig.text(
+            0.5,
+            0.02,
+            info,
+            ha='center',
+            va='center',
+            fontsize=7,
+            color='#0f3460',
+            fontweight='bold',
+            bbox=dict(boxstyle='round,pad=0.4', facecolor='#e8e8e8', edgecolor='#0f3460', alpha=0.95),
+        )
         prev_texts.append(txt)
 
-    ani = animation.FuncAnimation(
-        fig, update, frames=num_steps + 3,
-        interval=1200, repeat=True, repeat_delay=3000
-    )
+    ani = animation.FuncAnimation(fig, update, frames=num_steps + 3, interval=1200, repeat=True, repeat_delay=3000)
 
     plt.tight_layout(rect=[0, 0.06, 1, 0.94])
 
     output_path = 'comm_swizzle_animation.gif'
     print(f'Generating animation {output_path} ...')
-    print(f'  cores={NUM_CORES}, steps={num_steps}, iters={total_iters}, '
-          f'deterministic={IS_DETERMINISTIC}')
+    print(f'  cores={NUM_CORES}, steps={num_steps}, iters={total_iters}, deterministic={IS_DETERMINISTIC}')
     for s, tasks in enumerate(steps):
         ranks_hit = [r for _, _, r in tasks]
         dup = len(ranks_hit) != len(set(ranks_hit))
         mark = ' *** RANK COLLISION ***' if dup else ''
-        print(f'  Step {s}: {["(C"+str(c)+":d"+str(d)+",r"+str(r)+")" for c,d,r in tasks]}{mark}')
+        print(f'  Step {s}: {["(C" + str(c) + ":d" + str(d) + ",r" + str(r) + ")" for c, d, r in tasks]}{mark}')
     ani.save(output_path, writer='pillow', fps=1, dpi=120)
     print(f'Animation saved to: {output_path}')
 

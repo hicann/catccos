@@ -1,7 +1,7 @@
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This file is a part of the CANN Open Software.
-# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -12,7 +12,6 @@ import argparse
 import torch
 import math
 from typing import Tuple
-import numpy as np
 
 
 def tensor_to_file(tensor, file_name):
@@ -34,22 +33,15 @@ class MXFP8MatrixQuantizer:
     """
 
     DATA_FORMATS = {
-        'E4M3': {
-            'exp_bits': 4,
-            'mantissa_bits': 3,
-            'bias': 7,
-            'emax': 8,
-            'max_value': 448.0,
-            'min_value': -448.0
-        },
+        'E4M3': {'exp_bits': 4, 'mantissa_bits': 3, 'bias': 7, 'emax': 8, 'max_value': 448.0, 'min_value': -448.0},
         'E5M2': {
             'exp_bits': 5,
             'mantissa_bits': 2,
             'bias': 15,
             'emax': 15,
             'max_value': 57344.0,
-            'min_value': -57344.0
-        }
+            'min_value': -57344.0,
+        },
     }
 
     SCALE_FORMAT = {
@@ -62,7 +54,7 @@ class MXFP8MatrixQuantizer:
         'max_value': 2**127,
         'min_value': 2**-128,
         'signed': False,
-        'allow_zero': True
+        'allow_zero': True,
     }
 
     def __init__(self, data_format: str = 'E5M2', axis: int = 1, block_size: int = 32, epsilon: float = 1e-12):
@@ -164,7 +156,7 @@ class MXFP8MatrixQuantizer:
 
         exp = int(math.floor(log2_scale)) - self.config['emax']
         exp = max(self.SCALE_FORMAT['min_exp'], min(exp, self.SCALE_FORMAT['max_exp']))
-        scale = 2.0 ** exp
+        scale = 2.0**exp
         return scale, exp
 
     def _quantize_to_fp8(self, data: torch.Tensor) -> torch.Tensor:
@@ -240,7 +232,9 @@ class MXFP8MatrixQuantizer:
         else:
             return self._dequantize_by_cols(quantized_matrix, scale_matrix, M, N)
 
-    def _dequantize_by_rows(self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_rows(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         num_blocks = scale_matrix.shape[0]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
         for block_idx in range(num_blocks):
@@ -254,7 +248,9 @@ class MXFP8MatrixQuantizer:
                     dequantized_matrix[start_row:end_row, col] = quantized_matrix[start_row:end_row, col]
         return dequantized_matrix
 
-    def _dequantize_by_cols(self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_cols(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         num_blocks = scale_matrix.shape[1]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
         for block_idx in range(num_blocks):
@@ -273,11 +269,7 @@ def gen_data_fp8_e5m2(row, col, axis):
     """Generate MXFP8 E5M2 quantized data with scales and dequantized fp32 result."""
     matrix = torch.randn((row, col), dtype=torch.float32)
 
-    quantizer = MXFP8MatrixQuantizer(
-        data_format='E5M2',
-        axis=axis,
-        block_size=32
-    )
+    quantizer = MXFP8MatrixQuantizer(data_format='E5M2', axis=axis, block_size=32)
 
     quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix)
     dequantized_matrix = quantizer.dequantize_matrix(quantized_matrix, scale_matrix)
@@ -348,10 +340,12 @@ def gen_data(rank, m, k, n, trans_a, trans_b, output_path):
     # Use pre-transpose copies for golden computation
     # block_size=32 in quantizer => scaleK = k//32 groups per row/col
     block_size = 32
-    a_dequant = (a_fp8_golden.to(torch.float32) *
-                 torch.repeat_interleave(a_scale_golden.reshape(m, k // block_size), block_size, dim=1).to(torch.float32))
-    b_dequant = (b_fp8_golden.to(torch.float32) *
-                 torch.repeat_interleave(b_scale_golden.reshape(k // block_size, n), block_size, dim=0).to(torch.float32))
+    a_dequant = a_fp8_golden.to(torch.float32) * torch.repeat_interleave(
+        a_scale_golden.reshape(m, k // block_size), block_size, dim=1
+    ).to(torch.float32)
+    b_dequant = b_fp8_golden.to(torch.float32) * torch.repeat_interleave(
+        b_scale_golden.reshape(k // block_size, n), block_size, dim=0
+    ).to(torch.float32)
     c_bf16 = torch.matmul(a_dequant, b_dequant).to(torch.bfloat16)
     return c_fp32, c_bf16
 

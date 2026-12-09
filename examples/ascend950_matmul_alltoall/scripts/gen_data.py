@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 import torch
 import os
 import sys
@@ -30,9 +38,7 @@ def gen_matmul_alltoall_data():
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "out_dtype", type=DataType.from_str, choices=[DataType.FLOAT16, DataType.BF16]
-    )
+    parser.add_argument("out_dtype", type=DataType.from_str, choices=[DataType.FLOAT16, DataType.BF16])
     parser.add_argument("rank_size", type=int)
     parser.add_argument("m", type=int, help="M dimension (must be divisible by rank_size)")
     parser.add_argument("n", type=int)
@@ -51,10 +57,7 @@ def gen_matmul_alltoall_data():
     l0c_dtype = torch.float32
 
     # Generate per-rank A matrices and shared B
-    a_list = [
-        gen_random_data([M, K], dtype=args.out_dtype.torch_type)
-        for _ in range(rank_size)
-    ]
+    a_list = [gen_random_data([M, K], dtype=args.out_dtype.torch_type) for _ in range(rank_size)]
     b = gen_random_data([K, N], dtype=args.out_dtype.torch_type)
 
     # Save per-rank input files
@@ -71,10 +74,7 @@ def gen_matmul_alltoall_data():
         tensor_to_file(b_gm, os.path.join(data_dir, f"rank_{i}_b.bin"))
 
     # Compute per-rank MatMul results first
-    c_list = [
-        torch.matmul(a_list[i].to(l0c_dtype), b.to(l0c_dtype))
-        for i in range(rank_size)
-    ]
+    c_list = [torch.matmul(a_list[i].to(l0c_dtype), b.to(l0c_dtype)) for i in range(rank_size)]
 
     # Generate golden for each rank after AlltoAll
     for j in range(rank_size):
@@ -85,9 +85,7 @@ def gen_matmul_alltoall_data():
 
         tensor_to_file(golden_j, os.path.join(data_dir, f"golden_{j}.bin"))
 
-    print(
-        f"Generated MatMul+AlltoAll data: M={M}, N={N}, K={K}, rank_size={rank_size}, chunk={chunk}"
-    )
+    print(f"Generated MatMul+AlltoAll data: M={M}, N={N}, K={K}, rank_size={rank_size}, chunk={chunk}")
 
 
 if __name__ == "__main__":

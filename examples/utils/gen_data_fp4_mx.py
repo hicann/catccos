@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # ----------------------------------------------------------------------------
-# This program is free software, you can redistribute it and/or modify.
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This file is a part of the CANN Open Software.
-# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # ----------------------------------------------------------------------------
 
@@ -14,10 +14,10 @@ import argparse
 import math
 import torch
 import os
-import torch.nn as nn
-from typing import Tuple, Optional, Union, List
+from typing import Tuple
 import numpy as np
-from utils import DataType, tensor_to_file
+from utils import DataType
+
 
 class MXFP4MatrixQuantizer:
     """
@@ -31,24 +31,10 @@ class MXFP4MatrixQuantizer:
 
     # FP4 数据格式定义
     DATA_FORMATS = {
-        'E2M1': {
-            'exp_bits': 2,
-            'mantissa_bits': 1,
-            'bias': 1,
-            'emax': 2,
-            'max_value': 6.0,
-            'min_value': -6.0
-        },
-        'E1M2': {
-            'exp_bits': 1,
-            'mantissa_bits': 2,
-            'bias': 1,
-            'emax': 0,
-            'max_value': 1.75,
-            'min_value': -1.75
-        }
+        'E2M1': {'exp_bits': 2, 'mantissa_bits': 1, 'bias': 1, 'emax': 2, 'max_value': 6.0, 'min_value': -6.0},
+        'E1M2': {'exp_bits': 1, 'mantissa_bits': 2, 'bias': 1, 'emax': 0, 'max_value': 1.75, 'min_value': -1.75},
     }
-    
+
     # FP8_E8M0FNU 缩放格式定义
     SCALE_FORMAT = {
         'name': 'FP8_E8M0FNU',
@@ -57,17 +43,13 @@ class MXFP4MatrixQuantizer:
         'bias': 128,  # 偏置为128，0表示指数-128
         'max_exp': 127,
         'min_exp': -128,
-        'max_value': 2**127,   # 约 1.7e38
+        'max_value': 2**127,  # 约 1.7e38
         'min_value': 2**-128,  # 约 2.9e-39
-        'signed': False,       # 无符号，仅正数
-        'allow_zero': True     # 允许零值（指数-128表示零）
+        'signed': False,  # 无符号，仅正数
+        'allow_zero': True,  # 允许零值（指数-128表示零）
     }
 
-    def __init__(self,
-                 data_format: str = 'E2M1',
-                 axis: int = 1,
-                 block_size: int = 32,
-                 epsilon: float = 1e-12):
+    def __init__(self, data_format: str = 'E2M1', axis: int = 1, block_size: int = 32, epsilon: float = 1e-12):
         """
         初始化 MXFP4 矩阵量化器
 
@@ -96,11 +78,7 @@ class MXFP4MatrixQuantizer:
         self._build_fp4_lookup_table()
 
         # 量化统计
-        self.stats = {
-            'total_blocks': 0,
-            'scale_exponents': [],
-            'quantization_errors': []
-        }
+        self.stats = {'total_blocks': 0, 'scale_exponents': [], 'quantization_errors': []}
 
     def _build_fp4_lookup_table(self):
         """构建 FP4 值查找表"""
@@ -108,7 +86,7 @@ class MXFP4MatrixQuantizer:
             self._build_e2m1_lookup_table()
         else:
             self._build_e1m2_lookup_table()
-            
+
         # 创建正向查找表
         self.fp4_lut = torch.tensor(self.value_table, dtype=torch.float32)
         self.fp4_min = self.config['min_value']
@@ -124,8 +102,8 @@ class MXFP4MatrixQuantizer:
             # 解码4位值
             # 位布局: [符号(1位)][指数(2位)][尾数(1位)]
             sign = (i >> 3) & 0x01  # 第3位是符号位
-            exp = (i >> 1) & 0x03   # 第1-2位是指数
-            mantissa = i & 0x01     # 第0位是尾数
+            exp = (i >> 1) & 0x03  # 第1-2位是指数
+            mantissa = i & 0x01  # 第0位是尾数
 
             # E2M1 格式解码
             if exp == 0:
@@ -155,8 +133,8 @@ class MXFP4MatrixQuantizer:
             # 解码4位值
             # 位布局: [符号(1位)][指数(1位)][尾数(2位)]
             sign = (i >> 3) & 0x01  # 第3位是符号位
-            exp = (i >> 2) & 0x01   # 第2位是指数
-            mantissa = i & 0x03     # 第0-1位是尾数 (2位)
+            exp = (i >> 2) & 0x01  # 第2位是指数
+            mantissa = i & 0x03  # 第0-1位是尾数 (2位)
 
             # E1M2 格式解码
             if exp == 0:
@@ -202,11 +180,10 @@ class MXFP4MatrixQuantizer:
         exp = int(math.floor(log2_scale)) - self.config['emax']
 
         # 钳位到 E8M0FNU 范围 [-128, 127]
-        exp = max(self.SCALE_FORMAT['min_exp'],
-                    min(exp, self.SCALE_FORMAT['max_exp']))
+        exp = max(self.SCALE_FORMAT['min_exp'], min(exp, self.SCALE_FORMAT['max_exp']))
 
         # 计算缩放因子
-        scale = 2.0 ** exp
+        scale = 2.0**exp
 
         return scale, exp
 
@@ -274,8 +251,7 @@ class MXFP4MatrixQuantizer:
 
         return quantized_scaled, scale, exp
 
-    def quantize_matrix(self,
-                       matrix: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def quantize_matrix(self, matrix: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         量化二维矩阵
 
@@ -292,11 +268,7 @@ class MXFP4MatrixQuantizer:
         M, N = matrix.shape
 
         # 重置统计
-        self.stats = {
-            'total_blocks': 0,
-            'scale_exponents': [],
-            'quantization_errors': []
-        }
+        self.stats = {'total_blocks': 0, 'scale_exponents': [], 'quantization_errors': []}
 
         # 根据量化轴确定分块方式
         if self.axis == 0:  # 行方向量化
@@ -304,9 +276,7 @@ class MXFP4MatrixQuantizer:
         else:  # 列方向量化
             return self._quantize_by_cols(matrix, M, N)
 
-    def _quantize_by_rows(self,
-                         matrix: torch.Tensor,
-                         M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _quantize_by_rows(self, matrix: torch.Tensor, M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         按行方向量化
 
@@ -337,13 +307,9 @@ class MXFP4MatrixQuantizer:
                 try:
                     quantized_col, scale, scale_exp = self._process_block(col_data)
                 except (RuntimeError, ValueError, TypeError) as exc:
-                    raise RuntimeError(
-                        f"Failed to quantize row block {block_idx}, column {col}"
-                    ) from exc
+                    raise RuntimeError(f"Failed to quantize row block {block_idx}, column {col}") from exc
                 if not isinstance(scale_exp, int):
-                    raise TypeError(
-                        f"Invalid scale exponent type: {type(scale_exp).__name__}"
-                    )
+                    raise TypeError(f"Invalid scale exponent type: {type(scale_exp).__name__}")
 
                 # 存储结果
                 quantized_matrix[start_row:end_row, col] = quantized_col
@@ -353,9 +319,7 @@ class MXFP4MatrixQuantizer:
 
         return quantized_matrix, scale_matrix
 
-    def _quantize_by_cols(self,
-                         matrix: torch.Tensor,
-                         M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _quantize_by_cols(self, matrix: torch.Tensor, M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         按列方向量化
 
@@ -386,13 +350,9 @@ class MXFP4MatrixQuantizer:
                 try:
                     quantized_row, scale, scale_exp = self._process_block(row_data)
                 except (RuntimeError, ValueError, TypeError) as exc:
-                    raise RuntimeError(
-                        f"Failed to quantize column block {block_idx}, row {row}"
-                    ) from exc
+                    raise RuntimeError(f"Failed to quantize column block {block_idx}, row {row}") from exc
                 if not isinstance(scale_exp, int):
-                    raise TypeError(
-                        f"Invalid scale exponent type: {type(scale_exp).__name__}"
-                    )
+                    raise TypeError(f"Invalid scale exponent type: {type(scale_exp).__name__}")
 
                 # 存储结果
                 quantized_matrix[row, start_col:end_col] = quantized_row
@@ -416,28 +376,21 @@ class MXFP4MatrixQuantizer:
                 'min': min(exponents),
                 'max': max(exponents),
                 'mean': sum(exponents) / len(exponents),
-                'std': np.std(exponents) if len(exponents) > 1 else 0
+                'std': np.std(exponents) if len(exponents) > 1 else 0,
             },
             'quantization_errors': {
                 'min': min(errors),
                 'max': max(errors),
                 'mean': sum(errors) / len(errors),
-                'std': np.std(errors) if len(errors) > 1 else 0
+                'std': np.std(errors) if len(errors) > 1 else 0,
             },
-            'config': {
-                'data_format': self.data_format,
-                'axis': self.axis,
-                'block_size': self.block_size
-            }
+            'config': {'data_format': self.data_format, 'axis': self.axis, 'block_size': self.block_size},
         }
 
         # 指数分布
         unique_exps = set(exponents)
         stats['scale_exponents']['unique_count'] = len(unique_exps)
-        stats['scale_exponents']['distribution'] = {
-            exp: exponents.count(exp)
-            for exp in sorted(unique_exps)
-        }
+        stats['scale_exponents']['distribution'] = {exp: exponents.count(exp) for exp in sorted(unique_exps)}
 
         return stats
 
@@ -458,7 +411,7 @@ class MXFP4MatrixQuantizer:
         print(f"分块大小: {stats['config']['block_size']}")
         print(f"总块数: {stats['total_blocks']}")
 
-        print(f"\n缩放因子指数 (FP8_E8M0FNU):")
+        print("\n缩放因子指数 (FP8_E8M0FNU):")
         exp_stats = stats['scale_exponents']
         print(f"  范围: [{exp_stats['min']}, {exp_stats['max']}]")
         print(f"  均值: {exp_stats['mean']:.2f}")
@@ -467,22 +420,19 @@ class MXFP4MatrixQuantizer:
 
         # 显示最常见的指数
         if exp_stats['distribution']:
-            print(f"  常见指数:")
-            sorted_exps = sorted(exp_stats['distribution'].items(),
-                               key=lambda x: x[1], reverse=True)
+            print("  常见指数:")
+            sorted_exps = sorted(exp_stats['distribution'].items(), key=lambda x: x[1], reverse=True)
             for exp, count in sorted_exps[:5]:
                 percentage = count / stats['total_blocks'] * 100
                 print(f"    2^{exp:4d}: {count:5d} 块 ({percentage:5.1f}%)")
 
-        print(f"\n量化误差:")
+        print("\n量化误差:")
         err_stats = stats['quantization_errors']
         print(f"  范围: [{err_stats['min']:.6f}, {err_stats['max']:.6f}]")
         print(f"  均值: {err_stats['mean']:.6f}")
         print(f"  标准差: {err_stats['std']:.6f}")
 
-    def dequantize_matrix(self,
-                         quantized_matrix: torch.Tensor,
-                         scale_matrix: torch.Tensor) -> torch.Tensor:
+    def dequantize_matrix(self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor) -> torch.Tensor:
         """
         反量化矩阵
 
@@ -501,10 +451,9 @@ class MXFP4MatrixQuantizer:
         else:  # 列方向
             return self._dequantize_by_cols(quantized_matrix, scale_matrix, M, N)
 
-    def _dequantize_by_rows(self,
-                           quantized_matrix: torch.Tensor,
-                           scale_matrix: torch.Tensor,
-                           M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_rows(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         """行方向反量化"""
         num_blocks = scale_matrix.shape[0]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
@@ -517,20 +466,15 @@ class MXFP4MatrixQuantizer:
             for col in range(N):
                 scale = scale_matrix[block_idx, col].item()
                 if abs(scale) > self.epsilon:
-                    dequantized_matrix[start_row:end_row, col] = (
-                        quantized_matrix[start_row:end_row, col] * scale
-                    )
+                    dequantized_matrix[start_row:end_row, col] = quantized_matrix[start_row:end_row, col] * scale
                 else:
-                    dequantized_matrix[start_row:end_row, col] = (
-                        quantized_matrix[start_row:end_row, col]
-                    )
+                    dequantized_matrix[start_row:end_row, col] = quantized_matrix[start_row:end_row, col]
 
         return dequantized_matrix
 
-    def _dequantize_by_cols(self,
-                           quantized_matrix: torch.Tensor,
-                           scale_matrix: torch.Tensor,
-                           M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_cols(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         """列方向反量化"""
         num_blocks = scale_matrix.shape[1]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
@@ -543,16 +487,12 @@ class MXFP4MatrixQuantizer:
             for row in range(M):
                 scale = scale_matrix[row, block_idx].item()
                 if abs(scale) > self.epsilon:
-                    dequantized_matrix[row, start_col:end_col] = (
-                        quantized_matrix[row, start_col:end_col] * scale
-                    )
+                    dequantized_matrix[row, start_col:end_col] = quantized_matrix[row, start_col:end_col] * scale
                 else:
-                    dequantized_matrix[row, start_col:end_col] = (
-                        quantized_matrix[row, start_col:end_col]
-                    )
+                    dequantized_matrix[row, start_col:end_col] = quantized_matrix[row, start_col:end_col]
 
         return dequantized_matrix
-    
+
     def _fp32_to_fp4(self, value: float) -> int:
         """
         将FP32转为FP4格式
@@ -584,15 +524,15 @@ class MXFP4MatrixQuantizer:
         exp = int(math.floor(log2_val))
 
         if exp < 0:
-            #使用非规格化数表示
+            # 使用非规格化数表示
             exp_biased = 0
             denorm_mantissa_val = abs_val / (2.0 ** (1 - bias))
             mantissa = int(math.ceil(denorm_mantissa_val * max_mant))
         else:
             exp_biased = exp + bias
             exp_biased = min(exp_biased, max_exp)
-            #计算尾数
-            mantissa_val = abs_val / (2.0 ** exp)
+            # 计算尾数
+            mantissa_val = abs_val / (2.0**exp)
             mantissa_frac = mantissa_val - 1.0
             mantissa = int(math.ceil(mantissa_frac * max_mant))
 
@@ -606,8 +546,8 @@ class MXFP4MatrixQuantizer:
             # 格式: [符号(1位) | 指数(1位) | 尾数(2位)]
             fp4_val = (sign << 3) | (exp_biased << 2) | mantissa
 
-        #高位为当前值的FP4，低位为0（占位符）
-        packed_uint8 = (fp4_val << 4)
+        # 高位为当前值的FP4，低位为0（占位符）
+        packed_uint8 = fp4_val << 4
         return packed_uint8
 
     def _fp4_to_fp32(self, fp4_val: int) -> float:
@@ -622,10 +562,6 @@ class MXFP4MatrixQuantizer:
         """
         if fp4_val == 0:
             return 0.0
-
-        exp_bits = self.config['exp_bits']
-        mant_bits = self.config['mantissa_bits']
-        bias = self.config['bias']
 
         # 解析4位
         if self.data_format == 'E2M1':
@@ -656,7 +592,7 @@ class MXFP4MatrixQuantizer:
             value = -value
 
         return value
-    
+
     def matrix_fp32_to_fp4(self, matrix: float) -> int:
         rows, cols = matrix.shape
 
@@ -664,13 +600,13 @@ class MXFP4MatrixQuantizer:
         for row in range(rows):
             for col in range(cols):
                 idx = col // 2  # 在matrix中的索引
-                pos_in_uint8 = col % 2 # 在uint8中的位置（0：低4位， 1：高4位）
+                pos_in_uint8 = col % 2  # 在uint8中的位置（0：低4位， 1：高4位）
 
                 # 转换单个值
                 val = float(matrix[row, col])
                 packed_uint8 = self._fp32_to_fp4(val)
 
-                #提取FP4值
+                # 提取FP4值
                 fp4_val = (packed_uint8 >> 4) & 0x0F
 
                 # 将FP4值放入matrix的适当位置
@@ -699,23 +635,17 @@ class MXFP4MatrixQuantizer:
                 matrix_float[row, col * 2 + 1] = self._fp4_to_fp32(fp4_low)
         return matrix_float
 
+
 def gen_data_fp4_e2m1(row, col, axis, trans):
     matrix = torch.randn((row, col), dtype=torch.float32)
 
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E2M1',
-        axis=axis,
-        block_size=32
-    )
+    quantizer = MXFP4MatrixQuantizer(data_format='E2M1', axis=axis, block_size=32)
 
     # 量化
     quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix)
 
     # 反量化
-    dequantized_matrix = quantizer.dequantize_matrix(
-        quantized_matrix,
-        scale_matrix
-    )
+    dequantized_matrix = quantizer.dequantize_matrix(quantized_matrix, scale_matrix)
 
     if trans == 1:
         quantized_matrix = quantized_matrix.t()
@@ -725,23 +655,17 @@ def gen_data_fp4_e2m1(row, col, axis, trans):
 
     return quantized_matrix, scale_matrix, quantized_matrix_uint8, scale_matrix_fp8, dequantized_matrix
 
+
 def gen_data_fp4_e1m2(row, col, axis, trans):
     matrix = torch.randn((row, col), dtype=torch.float32)
 
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E1M2',
-        axis=axis,
-        block_size=32
-    )
+    quantizer = MXFP4MatrixQuantizer(data_format='E1M2', axis=axis, block_size=32)
 
     # 量化
     quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix)
 
     # 反量化
-    dequantized_matrix = quantizer.dequantize_matrix(
-        quantized_matrix,
-        scale_matrix
-    )
+    dequantized_matrix = quantizer.dequantize_matrix(quantized_matrix, scale_matrix)
 
     if trans == 1:
         quantized_matrix = quantized_matrix.t()
@@ -762,11 +686,8 @@ def gen_golden_data():
     parser.add_argument('k', type=int)
     parser.add_argument('trans_a', type=int)
     parser.add_argument('trans_b', type=int)
-    parser.add_argument('data_dir', type=str,
-                        help='Directory to save the data files',
-                        default="./out")
+    parser.add_argument('data_dir', type=str, help='Directory to save the data files', default="./out")
     args = parser.parse_args()
-    out_dtype = args.out_dtype.torch_type
     rank_size = args.rank_size
     m, n, k = args.m, args.n, args.k
     trans_a, trans_b = args.trans_a, args.trans_b
@@ -786,11 +707,11 @@ def gen_golden_data():
         a_scale_fp8 = a_scale_fp8.reshape(a_scale_fp8.shape[0], a_scale_fp8.shape[1] // 2, 2)
         b_scale_fp8 = b_scale_fp8.reshape(b_scale_fp8.shape[0] // 2, 2, b_scale_fp8.shape[1])
 
-        if(trans_a == 1):
+        if trans_a == 1:
             a_scale_fp8 = a_scale_fp8.permute(1, 0, 2)
             a_scale_fp32 = a_scale_fp32.permute(1, 0)
 
-        if(trans_b == 1):
+        if trans_b == 1:
             b_scale_fp8 = b_scale_fp8.permute(2, 0, 1)
             b_scale_fp32 = b_scale_fp32.permute(1, 0)
         else:

@@ -20,13 +20,7 @@ Pass a comma-separated device list to the run script:
 bash scripts/run.sh 0,1
 ```
 
-The script reads shapes from `scripts/test_shapes.csv`, generates input and golden data under `output/`, launches one process per device, and verifies `output.bin` against `golden.bin`.
-
-For ACLNN and FP32 double-golden verification:
-
-```bash
-bash scripts/run_double_golden_verify.sh 0,1
-```
+The script reads shapes from `scripts/test_shapes.csv`, generates input and golden data under `output/`, and launches one process per device. It performs FP32 and ACLNN double-golden verification of `output.bin` using `golden_fp32.bin` and `golden_aclnn.bin` (`verify_result.py --golden_low=.../golden_aclnn.bin`).
 
 ## Manual launch
 

@@ -1,12 +1,20 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 import os
 import torch
-import numpy as np
 import torch_npu
+
+from utils import DataType, tensor_to_file
 
 BIAS_LOW = -65536
 BIAS_HIGH = 65536
 
-from utils import DataType, tensor_to_file
 
 class QuantMatmulModel(torch.nn.Module):
     def __init__(self):
@@ -14,14 +22,9 @@ class QuantMatmulModel(torch.nn.Module):
 
     def forward(self, x1, x2, scale, offset, bias, pertoken_scale, output_dtype=torch.bfloat16):
         return torch_npu.npu_quant_matmul(
-            x1,
-            x2,
-            scale,
-            offset=offset,
-            bias=bias,
-            pertoken_scale=pertoken_scale,
-            output_dtype=output_dtype
+            x1, x2, scale, offset=offset, bias=bias, pertoken_scale=pertoken_scale, output_dtype=output_dtype
         )
+
 
 def gen_random_data(size, dtype):
     if dtype == torch.float16 or dtype == torch.bfloat16 or dtype == torch.float32:
@@ -32,14 +35,16 @@ def gen_random_data(size, dtype):
             return torch.randint(-16, 16, size=size, dtype=dtype)
         else:
             # for debug use all ones.
-            print(f'[warning]: in debug mode, use all ones as input.')
+            print('[warning]: in debug mode, use all ones as input.')
             return torch.ones(size=size, dtype=dtype)
     else:
         print(f"Invalid dtype: {dtype}.")
         exit(1)
 
+
 def gen_golden_data():
     import argparse
+
     parser = argparse.ArgumentParser()
     parser.add_argument('kernel_name', type=str)
     parser.add_argument('out_dtype', type=DataType.from_str, choices=[DataType.FLOAT16, DataType.BF16])
@@ -49,9 +54,7 @@ def gen_golden_data():
     parser.add_argument('k', type=int)
     parser.add_argument('transA', type=int)
     parser.add_argument('transB', type=int)
-    parser.add_argument('data_dir', type=str,
-                        help='Directory to save the data files',
-                        default="./output")
+    parser.add_argument('data_dir', type=str, help='Directory to save the data files', default="./output")
     args = parser.parse_args()
     M, N, K = args.m, args.n, args.k
     data_dir = os.path.abspath(args.data_dir)
@@ -64,7 +67,7 @@ def gen_golden_data():
         scale_x2_gm = torch.randn(N, dtype=torch.float32) * 0.01
     else:
         # for debug
-        print(f'[warning]: in debug mode, use all 0.01 as scale input.')
+        print('[warning]: in debug mode, use all 0.01 as scale input.')
         scale_x1_gm = torch.ones(size=(M,), dtype=torch.float32) * 0.01
         scale_x2_gm = torch.ones(size=(N,), dtype=torch.float32) * 0.01
 
@@ -72,10 +75,10 @@ def gen_golden_data():
     scale_x2_gm_unsqueeze_0 = scale_x2_gm.unsqueeze(0)
 
     if debug:
-        print(f'[warning]: in debug mode, use {torch.arange(1, N+1, dtype=torch.int32)} as bias input.')
-        bias_gm = torch.arange(1, N+1, dtype=torch.int32)
+        print(f'[warning]: in debug mode, use {torch.arange(1, N + 1, dtype=torch.int32)} as bias input.')
+        bias_gm = torch.arange(1, N + 1, dtype=torch.int32)
     else:
-        bias_gm = torch.randint(low=BIAS_LOW, high=BIAS_HIGH+1, size=(N,), dtype=torch.int32)
+        bias_gm = torch.randint(low=BIAS_LOW, high=BIAS_HIGH + 1, size=(N,), dtype=torch.int32)
 
     # Placeholder for output buffer
     c_gm = torch.zeros((M // args.rank_size, N), dtype=args.out_dtype.torch_type)
@@ -95,9 +98,25 @@ def gen_golden_data():
         # npu matmul_dequant
         torch.npu.synchronize()
         if i == 0:
-            aclnn_accumulator_ranks[i] = quant_matmul_model(x1_gm_rank.npu(), x2_gm_rank.npu(), scale_x2_gm.npu(), None, bias_gm.npu(), scale_x1_gm.npu(), output_dtype=torch.float16)
+            aclnn_accumulator_ranks[i] = quant_matmul_model(
+                x1_gm_rank.npu(),
+                x2_gm_rank.npu(),
+                scale_x2_gm.npu(),
+                None,
+                bias_gm.npu(),
+                scale_x1_gm.npu(),
+                output_dtype=torch.float16,
+            )
         else:
-            aclnn_accumulator_ranks[i] = quant_matmul_model(x1_gm_rank.npu(), x2_gm_rank.npu(), scale_x2_gm.npu(), None, None, scale_x1_gm.npu(), output_dtype=torch.float16)
+            aclnn_accumulator_ranks[i] = quant_matmul_model(
+                x1_gm_rank.npu(),
+                x2_gm_rank.npu(),
+                scale_x2_gm.npu(),
+                None,
+                None,
+                scale_x1_gm.npu(),
+                output_dtype=torch.float16,
+            )
         torch.npu.synchronize()
 
         # cpu matmul_dequant
@@ -119,12 +138,12 @@ def gen_golden_data():
 
     for i in range(args.rank_size):
         mblock = M // args.rank_size
-        aclnn_accum_rank_i = aclnn_accumulator_ranks[i, i*mblock:(i+1)*mblock, :]
+        aclnn_accum_rank_i = aclnn_accumulator_ranks[i, i * mblock : (i + 1) * mblock, :]
         for j in range(args.rank_size):
             if i == j:
                 continue
-            aclnn_accum_rank_i += aclnn_accumulator_ranks[j, i*mblock:(i+1)*mblock, :]
-        aclnn_accumulator[i*mblock:(i+1)*mblock, :] = aclnn_accum_rank_i
+            aclnn_accum_rank_i += aclnn_accumulator_ranks[j, i * mblock : (i + 1) * mblock, :]
+        aclnn_accumulator[i * mblock : (i + 1) * mblock, :] = aclnn_accum_rank_i
 
     aclnn_result = aclnn_accumulator
     golden_result = golden_accumulator
@@ -137,12 +156,13 @@ def gen_golden_data():
     tensor_to_file(aclnn_result, os.path.join(data_dir, "golden_aclnn.bin"))
     tensor_to_file(golden_result, os.path.join(data_dir, "golden_fp32.bin"))
 
-    print(f"Generated common data:")
+    print("Generated common data:")
     print(f"{scale_x1_gm.shape=}")
     print(f"{scale_x2_gm.shape=}")
     print(f"{bias_gm.shape=}")
     print(f"{aclnn_result.shape=}, {aclnn_result.dtype=}")
     print(f"{golden_result.shape=}, {golden_result.dtype=}")
+
 
 if __name__ == '__main__':
     gen_golden_data()

@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """
 Golden data generator for MxQuantAllGather.
 
@@ -15,7 +23,7 @@ Output files per rank:
 
 import argparse
 import os
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 import numpy as np
 import torch
 
@@ -34,9 +42,7 @@ HAS_ML_DTYPES = float8_e4m3fn is not None
 
 _QUANT_BACKEND = os.environ.get("GEN_DATA_QUANT_BACKEND", "lut").lower()
 if _QUANT_BACKEND not in ("native", "lut"):
-    raise ValueError(
-        f"GEN_DATA_QUANT_BACKEND must be 'native' or 'lut' (got "
-        f"{_QUANT_BACKEND!r})")
+    raise ValueError(f"GEN_DATA_QUANT_BACKEND must be 'native' or 'lut' (got {_QUANT_BACKEND!r})")
 
 _FP8_FORMATS = {
     "E4M3": dict(
@@ -71,6 +77,7 @@ _FP4_FORMATS: Dict[str, Dict[str, float]] = {
         "min_value": -1.75,
     },
 }
+
 
 # --------------------------------------------------------------------------- #
 # FP8 LUT construction (kept identical to the baseline so that argmin returns
@@ -155,8 +162,7 @@ def _get_lut_pos(format_name: str) -> torch.Tensor:
         # Sanity check on construction (no runtime cost after first call).
         diffs = pos[1:] - pos[:-1]
         if (diffs < 0).any():
-            raise AssertionError(
-                f"{format_name} positive LUT half is not non-decreasing")
+            raise AssertionError(f"{format_name} positive LUT half is not non-decreasing")
         _LUT_POS_CACHE[format_name] = pos
     return _LUT_POS_CACHE[format_name]
 
@@ -165,8 +171,7 @@ def _get_lut_pos(format_name: str) -> torch.Tensor:
 # E8M0 scale exponent (vectorized exact replacement for
 # MXFP8MatrixQuantizer._compute_scale_fp8_e8m0fnu).
 # --------------------------------------------------------------------------- #
-def _e8m0_exp(max_abs: torch.Tensor, emax: int,
-              epsilon: float = _EPSILON) -> torch.Tensor:
+def _e8m0_exp(max_abs: torch.Tensor, emax: int, epsilon: float = _EPSILON) -> torch.Tensor:
     """Return the per-block E8M0 exponent (``int32`` tensor, same shape as
     ``max_abs``). For each element:
 
@@ -195,8 +200,7 @@ def _e8m0_exp(max_abs: torch.Tensor, emax: int,
 # i.e. round-half-toward-zero) without ever materializing a (..., 256)
 # distance tensor.
 # --------------------------------------------------------------------------- #
-def _vectorized_lut_quantize(scaled: torch.Tensor, format_name: str,
-                             fp8_dtype: torch.dtype) -> torch.Tensor:
+def _vectorized_lut_quantize(scaled: torch.Tensor, format_name: str, fp8_dtype: torch.dtype) -> torch.Tensor:
     """Quantize ``scaled`` to FP8 with the same semantics as the baseline
     ``MXFP8MatrixQuantizer._quantize_to_fp8`` (full-LUT ``argmin`` with
     PyTorch's lowest-index tie-breaking).
@@ -214,8 +218,8 @@ def _vectorized_lut_quantize(scaled: torch.Tensor, format_name: str,
       4. Re-apply the sign of ``x``. ``sign(0)*0 = +0``, which matches
          baseline (full argmin returns idx 0 = +0 for input 0).
     """
-    lut_pos = _get_lut_pos(format_name)                              # (128,)
-    last_idx = lut_pos.numel() - 1                                   # 127
+    lut_pos = _get_lut_pos(format_name)  # (128,)
+    last_idx = lut_pos.numel() - 1  # 127
 
     sign = torch.sign(scaled)
     mag = scaled.abs()
@@ -239,8 +243,7 @@ def _vectorized_lut_quantize(scaled: torch.Tensor, format_name: str,
     # ``argmin`` returns the lower index → +0. ``sign(-x) * 0`` here would
     # otherwise produce -0 (different byte: 0x80 vs 0x00 in float8_e4m3fn).
     zero_mask = chosen_mag == 0
-    snapped_fp32 = torch.where(
-        zero_mask, torch.zeros_like(snapped_fp32), snapped_fp32)
+    snapped_fp32 = torch.where(zero_mask, torch.zeros_like(snapped_fp32), snapped_fp32)
 
     # Cast is lossless: every value in `snapped_fp32` is an exact FP8 grid
     # point, so RNE picks itself.
@@ -252,9 +255,9 @@ def _vectorized_lut_quantize(scaled: torch.Tensor, format_name: str,
 # baseline (block-along-columns); ``_quantize_axis_first`` matches axis=0
 # (block-along-rows) by transposing.
 # --------------------------------------------------------------------------- #
-def _quantize_axis_last_fp8(matrix: torch.Tensor, format_name: str,
-                        block_size: int = _BLOCK_SIZE
-                        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize_axis_last_fp8(
+    matrix: torch.Tensor, format_name: str, block_size: int = _BLOCK_SIZE
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MX quantize along the last axis. Returns ``(quant_fp8 (M, N),
     scale (M, padded_blocks), dequant_fp32 (M, N))``.
 
@@ -277,18 +280,17 @@ def _quantize_axis_last_fp8(matrix: torch.Tensor, format_name: str,
 
     blocks = padded.view(M, num_blocks, block_size)
 
-    max_abs = blocks.abs().amax(dim=-1)                              # (M, NB)
-    exp = _e8m0_exp(max_abs, fp8_emax)                               # (M, NB)
-    scale = torch.exp2(exp.to(torch.float32))                        # (M, NB)
+    max_abs = blocks.abs().amax(dim=-1)  # (M, NB)
+    exp = _e8m0_exp(max_abs, fp8_emax)  # (M, NB)
+    scale = torch.exp2(exp.to(torch.float32))  # (M, NB)
 
-    scaled = blocks / scale.unsqueeze(-1)                            # (M, NB, BS)
+    scaled = blocks / scale.unsqueeze(-1)  # (M, NB, BS)
     scaled_clamped = scaled.clamp(-fp8_max, fp8_max)
 
     if _QUANT_BACKEND == "native":
         quant_fp8 = scaled_clamped.to(fp8_dtype)
     else:
-        quant_fp8 = _vectorized_lut_quantize(
-            scaled_clamped, format_name, fp8_dtype)
+        quant_fp8 = _vectorized_lut_quantize(scaled_clamped, format_name, fp8_dtype)
 
     # Dequantize: cast back to fp32 (lossless, exact LUT value), multiply by
     # the (power-of-two) scale → exact reconstruction matching the baseline
@@ -313,20 +315,17 @@ def _quantize_axis_last_fp8(matrix: torch.Tensor, format_name: str,
     return quant_fp8, scale, dequant
 
 
-def _quantize_axis_first_fp8(matrix: torch.Tensor, format_name: str,
-                         block_size: int = _BLOCK_SIZE
-                         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize_axis_first_fp8(
+    matrix: torch.Tensor, format_name: str, block_size: int = _BLOCK_SIZE
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MX quantize along the first axis (axis=0 in baseline)."""
-    qt, st, dt = _quantize_axis_last_fp8(
-        matrix.t().contiguous(), format_name, block_size)
-    return (qt.t().contiguous(),
-            st.t().contiguous(),
-            dt.t().contiguous())
+    qt, st, dt = _quantize_axis_last_fp8(matrix.t().contiguous(), format_name, block_size)
+    return (qt.t().contiguous(), st.t().contiguous(), dt.t().contiguous())
 
 
-def _quantize_fp8(matrix: torch.Tensor, format_name: str, axis: int,
-              block_size: int = _BLOCK_SIZE
-              ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize_fp8(
+    matrix: torch.Tensor, format_name: str, axis: int, block_size: int = _BLOCK_SIZE
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if axis == 0:
         return _quantize_axis_first_fp8(matrix, format_name, block_size)
     if axis == 1:
@@ -337,17 +336,14 @@ def _quantize_fp8(matrix: torch.Tensor, format_name: str, axis: int,
 def gen_data_fp8_e4m3(row, col, axis):
     matrix = torch.randn((row, col), dtype=torch.float32) * 10.0 - 5.0
     quant_fp8, scale_fp32, dequant_fp32 = _quantize_fp8(matrix, "E4M3", axis)
-    return (quant_fp8.to(torch.float8_e4m3fn),
-            scale_fp32.to(torch.float8_e8m0fnu),
-            dequant_fp32)
+    return (quant_fp8.to(torch.float8_e4m3fn), scale_fp32.to(torch.float8_e8m0fnu), dequant_fp32)
 
 
 def gen_data_fp8_e5m2(row, col, axis):
     matrix = torch.randn((row, col), dtype=torch.float32)
     quant_fp8, scale_fp32, dequant_fp32 = _quantize_fp8(matrix, "E5M2", axis)
-    return (quant_fp8.to(torch.float8_e5m2),
-            scale_fp32.to(torch.float8_e8m0fnu),
-            dequant_fp32)
+    return (quant_fp8.to(torch.float8_e5m2), scale_fp32.to(torch.float8_e8m0fnu), dequant_fp32)
+
 
 def _build_fp4_lut(format_name: str) -> torch.Tensor:
     config = _FP4_FORMATS[format_name]
@@ -411,7 +407,9 @@ def _pack_fp4_nibbles(index_matrix: torch.Tensor) -> torch.Tensor:
     return packed.to(torch.uint8)
 
 
-def _quantize_axis_last(matrix: torch.Tensor, format_name: str, block_size: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize_axis_last(
+    matrix: torch.Tensor, format_name: str, block_size: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m, n = matrix.shape
     padded_n = ((n + block_size - 1) // block_size) * block_size
     num_blocks = padded_n // block_size
@@ -449,12 +447,16 @@ def _quantize_axis_last(matrix: torch.Tensor, format_name: str, block_size: int)
     return quantized, scale, dequantized
 
 
-def _quantize_axis_first(matrix: torch.Tensor, format_name: str, block_size: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize_axis_first(
+    matrix: torch.Tensor, format_name: str, block_size: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     quantized_t, scale_t, dequantized_t = _quantize_axis_last(matrix.t().contiguous(), format_name, block_size)
     return quantized_t.t().contiguous(), scale_t.t().contiguous(), dequantized_t.t().contiguous()
 
 
-def _quantize(matrix: torch.Tensor, format_name: str, axis: int, block_size: int = _BLOCK_SIZE) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _quantize(
+    matrix: torch.Tensor, format_name: str, axis: int, block_size: int = _BLOCK_SIZE
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if axis == 0:
         return _quantize_axis_first(matrix, format_name, block_size)
     if axis == 1:
@@ -501,6 +503,7 @@ def fp32_to_bf16_bits(fp32_arr):
     rounding_bias = ((fp32_bits >> 16) & 1) + 0x7FFF
     bf16_bits = ((fp32_bits + rounding_bias) >> 16).astype(np.uint16)
     return bf16_bits
+
 
 def generate_and_process(args):
     rank_size = args.rankSize
@@ -565,9 +568,13 @@ if __name__ == "__main__":
     parser.add_argument("-n", type=int, required=True)
     parser.add_argument("-k", type=int, default=1)
     parser.add_argument("--block_size", type=int, default=32, help="MX block size")
-    parser.add_argument("--dtype", type=str, default="fp8_e4m3",
-                        choices=["fp8_e4m3", "fp8_e5m2", "fp4_e2m1", "fp4_e1m2"],
-                        help="MX quant output dtype")
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default="fp8_e4m3",
+        choices=["fp8_e4m3", "fp8_e5m2", "fp4_e2m1", "fp4_e1m2"],
+        help="MX quant output dtype",
+    )
     parser.add_argument("--data_dir", type=str, default="./data_mx_allgather")
 
     args = parser.parse_args()

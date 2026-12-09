@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 import os
 import torch
 import numpy as np
@@ -21,13 +29,17 @@ def pack_4bit_to_bytes_np(data_int8: np.ndarray) -> np.ndarray:
 
 def reorder_weight_int4_np(weight_int4_packed: np.ndarray, k: int, n: int, transB: int) -> np.ndarray:
     if transB:
-        assert k % 64 == 0, "k must be divisible by 64 when transB==1 (nZ layout)"
-        assert n % 16 == 0, "n must be divisible by 16 when transB==1 (nZ layout)"
+        if k % 64 != 0:
+            raise ValueError("k must be divisible by 64 when transB==1 (nZ layout)")
+        if n % 16 != 0:
+            raise ValueError("n must be divisible by 16 when transB==1 (nZ layout)")
         w = weight_int4_packed.reshape(n, -1).astype(np.uint8, copy=False)
         w = w.reshape(n // 16, 16, k // 64, 32).transpose(2, 0, 1, 3)
     else:
-        assert k % 16 == 0, "k must be divisible by 16 when transB==0 (zN layout)"
-        assert n % 64 == 0, "n must be divisible by 64 when transB==0 (zN layout)"
+        if k % 16 != 0:
+            raise ValueError("k must be divisible by 16 when transB==0 (zN layout)")
+        if n % 64 != 0:
+            raise ValueError("n must be divisible by 64 when transB==0 (zN layout)")
         w = weight_int4_packed.reshape(k, -1).astype(np.uint8, copy=False)
         w = w.reshape(k // 16, 16, n // 64, 32).transpose(2, 0, 1, 3)
 
@@ -35,7 +47,8 @@ def reorder_weight_int4_np(weight_int4_packed: np.ndarray, k: int, n: int, trans
 
 
 def pack_scale_per_channel_to_u64(scale_fp32: torch.Tensor) -> torch.Tensor:
-    assert scale_fp32.dtype == torch.float32 and scale_fp32.ndim == 2 and scale_fp32.shape[0] == 1
+    if scale_fp32.dtype != torch.float32 or scale_fp32.ndim != 2 or scale_fp32.shape[0] != 1:
+        raise ValueError("scale_fp32 must be a float32 tensor with shape (1, n)")
     n = scale_fp32.shape[1]
 
     scale_u32 = scale_fp32.view(torch.uint32)
@@ -45,10 +58,9 @@ def pack_scale_per_channel_to_u64(scale_fp32: torch.Tensor) -> torch.Tensor:
     return buf_u64.squeeze(0)
 
 
-def cpu_golden_like_sample(allgathered_a_int4: torch.Tensor,
-                           b_int4: torch.Tensor,
-                           scale_fp32: torch.Tensor,
-                           per_token_fp32: torch.Tensor) -> torch.Tensor:
+def cpu_golden_like_sample(
+    allgathered_a_int4: torch.Tensor, b_int4: torch.Tensor, scale_fp32: torch.Tensor, per_token_fp32: torch.Tensor
+) -> torch.Tensor:
     acc = torch.matmul(allgathered_a_int4.float(), b_int4.float())
     acc = acc.to(torch.float16).to(torch.float32)
     out = acc * scale_fp32
@@ -58,10 +70,10 @@ def cpu_golden_like_sample(allgathered_a_int4: torch.Tensor,
 
 def gen_golden_data():
     import argparse
+
     parser = argparse.ArgumentParser()
     parser.add_argument('kernel_name', type=str)
-    parser.add_argument('out_dtype', type=DataType.from_str,
-                        choices=[DataType.FLOAT16, DataType.BF16, DataType.INT8])
+    parser.add_argument('out_dtype', type=DataType.from_str, choices=[DataType.FLOAT16, DataType.BF16, DataType.INT8])
     parser.add_argument('rank_size', type=int)
     parser.add_argument('m', type=int)
     parser.add_argument('n', type=int)
@@ -76,7 +88,8 @@ def gen_golden_data():
     data_dir = os.path.abspath(args.data_dir)
     os.makedirs(data_dir, exist_ok=True)
 
-    assert args.transA == 0, "Transposition is not supported for matrices A."
+    if args.transA != 0:
+        raise ValueError("Transposition is not supported for matrices A.")
 
     scale_fp32 = torch.from_numpy(np.random.normal(0, 0.01, (1, N)).astype(np.float32))
     per_token_fp32 = torch.from_numpy(np.random.normal(0, 0.01, (M * rankSize, 1)).astype(np.float32))

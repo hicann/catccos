@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This file is a part of the CANN Open Software.
-# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -66,11 +66,7 @@ class MTECostModel:
         self.full_core_num = full_core_num
 
     def _get_cache_config(self, status: CacheStatus) -> MTECacheConfig:
-        return (
-            self.config.cache_hit
-            if status is CacheStatus.HIT
-            else self.config.cache_miss
-        )
+        return self.config.cache_hit if status is CacheStatus.HIT else self.config.cache_miss
 
     def nd2nz_continuous(
         self,
@@ -85,13 +81,8 @@ class MTECostModel:
             raise ValueError("only d_value=256 is supported")
         if min(core_num, instruction_num, n_value) <= 0:
             raise ValueError("core_num, instruction_num and n_value must be positive")
-        if (
-            self.config.read_otsd_bound <= 0
-            or self.config.nd2nz_cmd_otsd <= 0
-        ):
-            raise ValueError(
-                "read_otsd_bound and nd2nz_cmd_otsd must be positive"
-            )
+        if self.config.read_otsd_bound <= 0 or self.config.nd2nz_cmd_otsd <= 0:
+            raise ValueError("read_otsd_bound and nd2nz_cmd_otsd must be positive")
 
         if n_value > self.config.read_otsd_bound:
             base_time = self.nd2nz_continuous(
@@ -110,15 +101,11 @@ class MTECostModel:
         if n_value <= 32:
             request_count = n_value * (cmd_otsd + 1)
             schedule_time = cache.request_interval_ns * request_count
-            average_time_ns = (
-                schedule_time + cache.read_rtt_ns * cmd_otsd
-            ) / (cmd_otsd * cmd_rounds)
+            average_time_ns = (schedule_time + cache.read_rtt_ns * cmd_otsd) / (cmd_otsd * cmd_rounds)
         else:
             request_count = n_value * cmd_otsd * cmd_rounds
             schedule_time = cache.request_interval_ns * request_count
-            average_time_ns = (
-                schedule_time + cache.read_rtt_ns
-            ) / (cmd_otsd * cmd_rounds)
+            average_time_ns = (schedule_time + cache.read_rtt_ns) / (cmd_otsd * cmd_rounds)
 
         time_us = average_time_ns * instruction_num / 1000.0
         if core_num == self.full_core_num and cache_status is CacheStatus.HIT:
@@ -260,12 +247,7 @@ def _get_aiv_workload(
     tile_width = min(n, n0)
     element_count = tile_count * m0 * tile_width
     data_size_kb = element_count * config.element_size / 1024 / config.rank_size
-    tile_num = (
-        element_count
-        * config.element_size
-        / (n0 * block_m)
-        / config.rank_size
-    )
+    tile_num = element_count * config.element_size / (n0 * block_m) / config.rank_size
     return AivWorkload(tile_num=tile_num, data_size_kb=data_size_kb)
 
 
@@ -278,18 +260,10 @@ def _estimate_aiv_time(
     burstlen_otsd = t // 2
     write_time = 4.0 + 2.0 * burstlen_otsd + config.write_rtt_ns
     overlap_time = burstlen_otsd * config.remote_read_schedule_ns - write_time
-    ping_pong_time = (
-        config.remote_read_rtt_ns
-        + 2.0 * burstlen_otsd * config.remote_read_schedule_ns
-        + write_time
-    )
+    ping_pong_time = config.remote_read_rtt_ns + 2.0 * burstlen_otsd * config.remote_read_schedule_ns + write_time
     ping_pong_count = max(1, math.ceil(round(workload.tile_num / aiv_core_num, 5)))
 
-    time_us = (
-        25.0
-        + ping_pong_time * ping_pong_count
-        - overlap_time * (ping_pong_count - 1)
-    ) / 1000.0
+    time_us = (25.0 + ping_pong_time * ping_pong_count - overlap_time * (ping_pong_count - 1)) / 1000.0
 
     bandwidth = workload.data_size_kb / time_us
     if bandwidth > config.hccs_bandwidth:
@@ -376,39 +350,21 @@ def compute_cost_model(
         # tiling and generated CSV store 2 * t as commTileM.
         t = config.rank_size
         block_m = 2 * t
-        full_workload = _get_aiv_workload(
-            full_round_tiles, n, m0, n0, block_m, config
-        )
-        aiv_time = _estimate_aiv_time(
-            full_workload, t, aiv_core_num, config
-        )
+        full_workload = _get_aiv_workload(full_round_tiles, n, m0, n0, block_m, config)
+        aiv_time = _estimate_aiv_time(full_workload, t, aiv_core_num, config)
 
         if remainder_tiles:
-            tail_workload = _get_aiv_workload(
-                remainder_tiles, n, m0, n0, block_m, config
-            )
-            tail_time = _estimate_aiv_time(
-                tail_workload, t, aiv_core_num, config
-            )
+            tail_workload = _get_aiv_workload(remainder_tiles, n, m0, n0, block_m, config)
+            tail_time = _estimate_aiv_time(tail_workload, t, aiv_core_num, config)
         else:
             tail_time = aiv_time
 
-        sync_and_launch_time = (
-            config.sync_time_us * comm_count + config.launch_time_us
-        )
+        sync_and_launch_time = config.sync_time_us * comm_count + config.launch_time_us
         if aiv_time >= aic_time:
-            pipeline_time = (
-                aic_time
-                + aiv_time * (comm_count - 1)
-                + tail_time
-            )
+            pipeline_time = aic_time + aiv_time * (comm_count - 1) + tail_time
             bound_type = "AIV_bound"
         else:
-            pipeline_time = (
-                aic_time * (comm_count - 1)
-                + max(last_aic_time, aiv_time)
-                + tail_time
-            )
+            pipeline_time = aic_time * (comm_count - 1) + max(last_aic_time, aiv_time) + tail_time
             bound_type = "AIC_bound"
 
         results.append(

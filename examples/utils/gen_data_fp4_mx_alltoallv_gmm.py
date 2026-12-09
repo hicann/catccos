@@ -1,12 +1,19 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 import os
 import argparse
 import math
 import torch
-import torch.nn as nn
-from typing import Tuple, Optional, Union, List
-import numpy as np
+from typing import Tuple, List
 
 from utils import DataType, tensor_to_file
+
 
 class MXFP4MatrixQuantizer:
     """
@@ -20,22 +27,8 @@ class MXFP4MatrixQuantizer:
 
     # FP4 数据格式定义
     DATA_FORMATS = {
-        'E2M1': {
-            'exp_bits': 2,
-            'mantissa_bits': 1,
-            'bias': 1,
-            'emax': 2,
-            'max_value': 6.0,
-            'min_value': -6.0
-        },
-        'E1M2': {
-            'exp_bits': 1,
-            'mantissa_bits': 2,
-            'bias': 1,
-            'emax': 0,
-            'max_value': 1.75,
-            'min_value': -1.75
-        }
+        'E2M1': {'exp_bits': 2, 'mantissa_bits': 1, 'bias': 1, 'emax': 2, 'max_value': 6.0, 'min_value': -6.0},
+        'E1M2': {'exp_bits': 1, 'mantissa_bits': 2, 'bias': 1, 'emax': 0, 'max_value': 1.75, 'min_value': -1.75},
     }
 
     # FP8_E8M0FNU 缩放格式定义
@@ -46,17 +39,13 @@ class MXFP4MatrixQuantizer:
         'bias': 128,  # 偏置为128，0表示指数-128
         'max_exp': 127,
         'min_exp': -128,
-        'max_value': 2**127,   # 约 1.7e38
+        'max_value': 2**127,  # 约 1.7e38
         'min_value': 2**-128,  # 约 2.9e-39
-        'signed': False,       # 无符号，仅正数
-        'allow_zero': True     # 允许零值（指数-128表示零）
+        'signed': False,  # 无符号，仅正数
+        'allow_zero': True,  # 允许零值（指数-128表示零）
     }
 
-    def __init__(self,
-                 data_format: str = 'E2M1',
-                 axis: int = 1,
-                 block_size: int = 32,
-                 epsilon: float = 1e-12):
+    def __init__(self, data_format: str = 'E2M1', axis: int = 1, block_size: int = 32, epsilon: float = 1e-12):
         """
         初始化 MXFP4 矩阵量化器
 
@@ -106,8 +95,8 @@ class MXFP4MatrixQuantizer:
             # 解码4位值
             # 位布局: [符号(1位)][指数(2位)][尾数(1位)]
             sign = (i >> 3) & 0x01  # 第3位是符号位
-            exp = (i >> 1) & 0x03   # 第1-2位是指数
-            mantissa = i & 0x01     # 第0位是尾数
+            exp = (i >> 1) & 0x03  # 第1-2位是指数
+            mantissa = i & 0x01  # 第0位是尾数
 
             # E2M1 格式解码
             if exp == 0:
@@ -137,8 +126,8 @@ class MXFP4MatrixQuantizer:
             # 解码4位值
             # 位布局: [符号(1位)][指数(1位)][尾数(2位)]
             sign = (i >> 3) & 0x01  # 第3位是符号位
-            exp = (i >> 2) & 0x01   # 第2位是指数
-            mantissa = i & 0x03     # 第0-1位是尾数 (2位)
+            exp = (i >> 2) & 0x01  # 第2位是指数
+            mantissa = i & 0x03  # 第0-1位是尾数 (2位)
 
             # E1M2 格式解码
             if exp == 0:
@@ -184,11 +173,10 @@ class MXFP4MatrixQuantizer:
         exp = int(math.floor(log2_scale)) - self.config['emax']
 
         # 钳位到 E8M0FNU 范围 [-128, 127]
-        exp = max(self.SCALE_FORMAT['min_exp'],
-                    min(exp, self.SCALE_FORMAT['max_exp']))
+        exp = max(self.SCALE_FORMAT['min_exp'], min(exp, self.SCALE_FORMAT['max_exp']))
 
         # 计算缩放因子
-        scale = 2.0 ** exp
+        scale = 2.0**exp
 
         return scale, exp
 
@@ -243,8 +231,7 @@ class MXFP4MatrixQuantizer:
 
         return quantized_scaled, scale, exp
 
-    def quantize_matrix(self,
-                       matrix: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def quantize_matrix(self, matrix: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         量化二维矩阵
 
@@ -266,9 +253,7 @@ class MXFP4MatrixQuantizer:
         else:  # 列方向量化
             return self._quantize_by_cols(matrix, M, N)
 
-    def _quantize_by_rows(self,
-                         matrix: torch.Tensor,
-                         M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _quantize_by_rows(self, matrix: torch.Tensor, M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         按行方向量化
 
@@ -304,9 +289,7 @@ class MXFP4MatrixQuantizer:
 
         return quantized_matrix, scale_matrix
 
-    def _quantize_by_cols(self,
-                         matrix: torch.Tensor,
-                         M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _quantize_by_cols(self, matrix: torch.Tensor, M: int, N: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         按列方向量化
 
@@ -342,9 +325,7 @@ class MXFP4MatrixQuantizer:
 
         return quantized_matrix, scale_matrix
 
-    def dequantize_matrix(self,
-                         quantized_matrix: torch.Tensor,
-                         scale_matrix: torch.Tensor) -> torch.Tensor:
+    def dequantize_matrix(self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor) -> torch.Tensor:
         """
         反量化矩阵
 
@@ -363,10 +344,9 @@ class MXFP4MatrixQuantizer:
         else:  # 列方向
             return self._dequantize_by_cols(quantized_matrix, scale_matrix, M, N)
 
-    def _dequantize_by_rows(self,
-                           quantized_matrix: torch.Tensor,
-                           scale_matrix: torch.Tensor,
-                           M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_rows(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         """行方向反量化"""
         num_blocks = scale_matrix.shape[0]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
@@ -379,20 +359,15 @@ class MXFP4MatrixQuantizer:
             for col in range(N):
                 scale = scale_matrix[block_idx, col].item()
                 if abs(scale) > self.epsilon:
-                    dequantized_matrix[start_row:end_row, col] = (
-                        quantized_matrix[start_row:end_row, col] * scale
-                    )
+                    dequantized_matrix[start_row:end_row, col] = quantized_matrix[start_row:end_row, col] * scale
                 else:
-                    dequantized_matrix[start_row:end_row, col] = (
-                        quantized_matrix[start_row:end_row, col]
-                    )
+                    dequantized_matrix[start_row:end_row, col] = quantized_matrix[start_row:end_row, col]
 
         return dequantized_matrix
 
-    def _dequantize_by_cols(self,
-                           quantized_matrix: torch.Tensor,
-                           scale_matrix: torch.Tensor,
-                           M: int, N: int) -> torch.Tensor:
+    def _dequantize_by_cols(
+        self, quantized_matrix: torch.Tensor, scale_matrix: torch.Tensor, M: int, N: int
+    ) -> torch.Tensor:
         """列方向反量化"""
         num_blocks = scale_matrix.shape[1]
         dequantized_matrix = torch.zeros_like(quantized_matrix)
@@ -405,13 +380,9 @@ class MXFP4MatrixQuantizer:
             for row in range(M):
                 scale = scale_matrix[row, block_idx].item()
                 if abs(scale) > self.epsilon:
-                    dequantized_matrix[row, start_col:end_col] = (
-                        quantized_matrix[row, start_col:end_col] * scale
-                    )
+                    dequantized_matrix[row, start_col:end_col] = quantized_matrix[row, start_col:end_col] * scale
                 else:
-                    dequantized_matrix[row, start_col:end_col] = (
-                        quantized_matrix[row, start_col:end_col]
-                    )
+                    dequantized_matrix[row, start_col:end_col] = quantized_matrix[row, start_col:end_col]
 
         return dequantized_matrix
 
@@ -446,15 +417,15 @@ class MXFP4MatrixQuantizer:
         exp = int(math.floor(log2_val))
 
         if exp < 0:
-            #使用非规格化数表示
+            # 使用非规格化数表示
             exp_biased = 0
             denorm_mantissa_val = abs_val / (2.0 ** (1 - bias))
             mantissa = int(math.ceil(denorm_mantissa_val * max_mant))
         else:
             exp_biased = exp + bias
             exp_biased = min(exp_biased, max_exp)
-            #计算尾数
-            mantissa_val = abs_val / (2.0 ** exp)
+            # 计算尾数
+            mantissa_val = abs_val / (2.0**exp)
             mantissa_frac = mantissa_val - 1.0
             mantissa = int(math.ceil(mantissa_frac * max_mant))
 
@@ -468,8 +439,8 @@ class MXFP4MatrixQuantizer:
             # 格式: [符号(1位) | 指数(1位) | 尾数(2位)]
             fp4_val = (sign << 3) | (exp_biased << 2) | mantissa
 
-        #高位为当前值的FP4，低位为0（占位符）
-        packed_uint8 = (fp4_val << 4)
+        # 高位为当前值的FP4，低位为0（占位符）
+        packed_uint8 = fp4_val << 4
         return packed_uint8
 
     def _fp4_to_fp32(self, fp4_val: int) -> float:
@@ -484,10 +455,6 @@ class MXFP4MatrixQuantizer:
         """
         if fp4_val == 0:
             return 0.0
-
-        exp_bits = self.config['exp_bits']
-        mant_bits = self.config['mantissa_bits']
-        bias = self.config['bias']
 
         # 解析4位
         if self.data_format == 'E2M1':
@@ -526,13 +493,13 @@ class MXFP4MatrixQuantizer:
         for row in range(rows):
             for col in range(cols):
                 idx = col // 2  # 在matrix中的索引
-                pos_in_uint8 = col % 2 # 在uint8中的位置（0：低4位， 1：高4位）
+                pos_in_uint8 = col % 2  # 在uint8中的位置（0：低4位， 1：高4位）
 
                 # 转换单个值
                 val = float(matrix[row, col])
                 packed_uint8 = self._fp32_to_fp4(val)
 
-                #提取FP4值
+                # 提取FP4值
                 fp4_val = (packed_uint8 >> 4) & 0x0F
 
                 # 将FP4值放入matrix的适当位置
@@ -561,20 +528,16 @@ class MXFP4MatrixQuantizer:
                 matrix_float[row, col * 2 + 1] = self._fp4_to_fp32(fp4_low)
         return matrix_float
 
-def gen_data_a_fp4_e2m1(matrix: torch.Tensor, row, col, axis, transpose):
 
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E2M1',
-        axis=axis,
-        block_size=32
-    )
+def gen_data_a_fp4_e2m1(matrix: torch.Tensor, row, col, axis, transpose):
+    quantizer = MXFP4MatrixQuantizer(data_format='E2M1', axis=axis, block_size=32)
 
     # 量化
     quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix)
 
     scale_matrix = scale_matrix.reshape(scale_matrix.shape[0], scale_matrix.shape[1] // 2, 2)
 
-    if(transpose == 1):
+    if transpose == 1:
         quantized_matrix = quantized_matrix.t()
         scale_matrix = scale_matrix.permute(1, 0, 2)
 
@@ -583,29 +546,23 @@ def gen_data_a_fp4_e2m1(matrix: torch.Tensor, row, col, axis, transpose):
 
     return quantized_matrix_uint8, scale_matrix
 
-def gen_data_b_fp4_e2m1(matrix: torch.Tensor, local_expert_num, row, col, axis, transpose):
-    
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E2M1',
-        axis=axis,
-        block_size=32
-    )
 
-    quantized_tensors = torch.zeros(local_expert_num, row, ((col + 1) // 2), 
-                                   dtype=torch.uint8)
-    scale_tensors = torch.zeros(local_expert_num, row // 64, 2, col,
-                                dtype=torch.float8_e8m0fnu)
-    if(transpose == 1):
+def gen_data_b_fp4_e2m1(matrix: torch.Tensor, local_expert_num, row, col, axis, transpose):
+    quantizer = MXFP4MatrixQuantizer(data_format='E2M1', axis=axis, block_size=32)
+
+    quantized_tensors = torch.zeros(local_expert_num, row, ((col + 1) // 2), dtype=torch.uint8)
+    scale_tensors = torch.zeros(local_expert_num, row // 64, 2, col, dtype=torch.float8_e8m0fnu)
+    if transpose == 1:
         scale_tensors = scale_tensors.permute(0, 3, 1, 2)
     else:
         scale_tensors = scale_tensors.permute(0, 1, 3, 2)
-    
+
     for i in range(local_expert_num):
         matrix_kn = matrix[i]
         quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix_kn)
 
         scale_matrix = scale_matrix.reshape(scale_matrix.shape[0] // 2, 2, scale_matrix.shape[1])
-        if(transpose == 1):
+        if transpose == 1:
             quantized_matrix = quantized_matrix.t()
             scale_matrix = scale_matrix.permute(2, 0, 1)
         else:
@@ -619,42 +576,29 @@ def gen_data_b_fp4_e2m1(matrix: torch.Tensor, local_expert_num, row, col, axis, 
 
     return quantized_tensors, scale_tensors
 
+
 def gen_dequantized_matrix_a_fp4_e2m1(matrix: torch.Tensor, rank_size, row, col, axis):
-    
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E2M1',
-        axis=axis,
-        block_size=32
-    )
-    dequantized_tensors = torch.zeros(rank_size, row, col, 
-                                      dtype=matrix.dtype)
-    
+    quantizer = MXFP4MatrixQuantizer(data_format='E2M1', axis=axis, block_size=32)
+    dequantized_tensors = torch.zeros(rank_size, row, col, dtype=matrix.dtype)
+
     for i in range(rank_size):
         matrix_mk = matrix[i]
         # 量化
         quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix_mk)
 
         # 反量化
-        dequantized_matrix = quantizer.dequantize_matrix(
-            quantized_matrix,
-            scale_matrix
-        )
+        dequantized_matrix = quantizer.dequantize_matrix(quantized_matrix, scale_matrix)
 
         dequantized_tensors[i] = dequantized_matrix.to(matrix.dtype)
 
     return dequantized_tensors
 
-def gen_dequantized_matrix_b_fp4_e2m1(matrix: torch.Tensor, rank_size, local_expert_num, row, col, axis):
-    
-    quantizer = MXFP4MatrixQuantizer(
-        data_format='E2M1',
-        axis=axis,
-        block_size=32
-    )
 
-    dequantized_tensors = torch.zeros(rank_size, local_expert_num, row, col, 
-                                      dtype=matrix.dtype)
-    
+def gen_dequantized_matrix_b_fp4_e2m1(matrix: torch.Tensor, rank_size, local_expert_num, row, col, axis):
+    quantizer = MXFP4MatrixQuantizer(data_format='E2M1', axis=axis, block_size=32)
+
+    dequantized_tensors = torch.zeros(rank_size, local_expert_num, row, col, dtype=matrix.dtype)
+
     for i in range(rank_size):
         for j in range(local_expert_num):
             matrix_kn = matrix[i][j]
@@ -662,19 +606,13 @@ def gen_dequantized_matrix_b_fp4_e2m1(matrix: torch.Tensor, rank_size, local_exp
             quantized_matrix, scale_matrix = quantizer.quantize_matrix(matrix_kn)
 
             # 反量化
-            dequantized_matrix = quantizer.dequantize_matrix(
-                quantized_matrix,
-                scale_matrix
-            )
+            dequantized_matrix = quantizer.dequantize_matrix(quantized_matrix, scale_matrix)
             dequantized_tensors[i][j] = dequantized_matrix.to(matrix.dtype)
 
     return dequantized_tensors
 
-def random_uniform(
-    low: float, high: float,
-    size: Tuple,
-    dtype: torch.dtype = torch.float32
-) -> torch.Tensor:
+
+def random_uniform(low: float, high: float, size: Tuple, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     # 计算两次采样的长度
     element_num = math.prod(size)
     l0 = math.floor(math.sqrt(element_num))
@@ -683,16 +621,15 @@ def random_uniform(
     # 生成两次采样在 U(0, 1) 下的随机 tensor
     sample1 = torch.rand(size=(l0,), dtype=dtype).repeat(math.ceil(element_num / l0))[:element_num]
     sample2 = torch.rand(size=(l1,), dtype=dtype).repeat(math.ceil(element_num / l1))[:element_num]
-    
+
     # 将两次采样结果组合为 U(0, 1) 的 tensor
     sample_add = sample1 + sample2
     sample_result = sample_add - torch.floor(sample_add)
     return (sample_result * (high - low) + low).reshape(size)
 
+
 def generate_constrained_row_sum_tensor(
-    row_sum: int,
-    size: Tuple[int, int],
-    dtype: torch.dtype = torch.int32
+    row_sum: int, size: Tuple[int, int], dtype: torch.dtype = torch.int32
 ) -> torch.Tensor:
     row, col = size
     tensor = torch.empty(size=size, dtype=torch.int32)
@@ -701,10 +638,9 @@ def generate_constrained_row_sum_tensor(
     tensor[:, 1:] = tensor[:, 1:] - tensor[:, :-1]
     return tensor
 
+
 def simulate_all_to_all_v_with_permute(
-    input_list: List[torch.Tensor],
-    global_tokens_per_expert: torch.Tensor,
-    ep_size: int
+    input_list: List[torch.Tensor], global_tokens_per_expert: torch.Tensor, ep_size: int
 ) -> List[torch.Tensor]:
     rank_size, expert_num = global_tokens_per_expert.shape
     local_expert_num = expert_num // ep_size
@@ -713,28 +649,28 @@ def simulate_all_to_all_v_with_permute(
         for rank_idx, input in enumerate(input_list)
     ]
     return [
-        torch.cat([
-            input_groups[(output_rank_idx % ep_size) * local_expert_num + local_expert_idx]
-            for local_expert_idx in range(local_expert_num)
-            for input_groups in input_groups_list
-        ], dim=0)
+        torch.cat(
+            [
+                input_groups[(output_rank_idx % ep_size) * local_expert_num + local_expert_idx]
+                for local_expert_idx in range(local_expert_num)
+                for input_groups in input_groups_list
+            ],
+            dim=0,
+        )
         for output_rank_idx in range(rank_size)
     ]
 
-def grouped_matmul(
-    activation: torch.Tensor,
-    weight: torch.Tensor,
-    group_list: torch.Tensor
-) -> torch.Tensor:
+
+def grouped_matmul(activation: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
     activation_list = torch.split(activation.to(torch.float32), group_list.tolist(), dim=0)
     weight_list = weight.to(torch.float32)
-    results: list[torch.Tensor] = [None] * len(activation_list) # type: ignore
+    results: list[torch.Tensor] = [None] * len(activation_list)  # type: ignore
     for i, (activation, weight) in enumerate(zip(activation_list, weight_list)):
         results[i] = torch.mm(activation, weight)
     return torch.cat(results, dim=0)
 
+
 def generate_data(args: argparse.Namespace) -> None:
-    out_type = args.out_type.torch_type
     rank_size = args.rank_size
     m, n, k = args.m, args.n, args.k
     trans_a, trans_b = args.trans_a, args.trans_b
@@ -751,20 +687,29 @@ def generate_data(args: argparse.Namespace) -> None:
     matrix_b_origin_world = random_uniform(-2.0, 2.0, size=(rank_size, local_expert_num, k, n))
 
     matrix_a_dequantized_origin_world = gen_dequantized_matrix_a_fp4_e2m1(matrix_a_origin_world, rank_size, m, k, 1)
-    matrix_b_dequantized_origin_world = gen_dequantized_matrix_b_fp4_e2m1(matrix_b_origin_world, rank_size, local_expert_num, k, n, 0)
+    matrix_b_dequantized_origin_world = gen_dequantized_matrix_b_fp4_e2m1(
+        matrix_b_origin_world, rank_size, local_expert_num, k, n, 0
+    )
 
     global_tokens_per_expert = generate_constrained_row_sum_tensor(row_sum=m, size=(rank_size, expert_num))
-    global_tokens_per_local_expert_world = global_tokens_per_expert.reshape(
-        shape=(rank_size, ep_size, local_expert_num)).permute(1, 0, 2).repeat(tp_size, 1, 1)
+    global_tokens_per_local_expert_world = (
+        global_tokens_per_expert.reshape(shape=(rank_size, ep_size, local_expert_num))
+        .permute(1, 0, 2)
+        .repeat(tp_size, 1, 1)
+    )
 
     print(global_tokens_per_expert)
 
-    permute_a_list = simulate_all_to_all_v_with_permute(list(matrix_a_dequantized_origin_world), global_tokens_per_expert, ep_size)
+    permute_a_list = simulate_all_to_all_v_with_permute(
+        list(matrix_a_dequantized_origin_world), global_tokens_per_expert, ep_size
+    )
 
     group_list_world = global_tokens_per_local_expert_world.sum(dim=1)
     output_list = [
         grouped_matmul(input, other, group_list)
-        for input, other, group_list in zip(permute_a_list, list(matrix_b_dequantized_origin_world), list(group_list_world))
+        for input, other, group_list in zip(
+            permute_a_list, list(matrix_b_dequantized_origin_world), list(group_list_world)
+        )
     ]
 
     matrix_a_world = matrix_a_origin_world.mT if trans_a else matrix_a_origin_world
@@ -781,14 +726,19 @@ def generate_data(args: argparse.Namespace) -> None:
         tensor_to_file(a_scale_np, os.path.join(data_dir, f"input_a_scale_{rank_idx}.bin"))
         tensor_to_file(b_np, os.path.join(data_dir, f"input_b_{rank_idx}.bin"))
         tensor_to_file(b_scale_np, os.path.join(data_dir, f"input_b_scale_{rank_idx}.bin"))
-        tensor_to_file(global_tokens_per_expert[rank_idx], os.path.join(data_dir, f"local_tokens_per_expert_{rank_idx}.bin"))
-        tensor_to_file(global_tokens_per_local_expert_world[rank_idx],
-                       os.path.join(data_dir, f"global_tokens_per_local_expert_{rank_idx}.bin"))
+        tensor_to_file(
+            global_tokens_per_expert[rank_idx], os.path.join(data_dir, f"local_tokens_per_expert_{rank_idx}.bin")
+        )
+        tensor_to_file(
+            global_tokens_per_local_expert_world[rank_idx],
+            os.path.join(data_dir, f"global_tokens_per_local_expert_{rank_idx}.bin"),
+        )
 
         output = output_list[rank_idx]
         padding_output = torch.zeros(size=(rank_size * m, n), dtype=torch.float32)
-        padding_output[:output.shape[0]] = output
+        padding_output[: output.shape[0]] = output
         tensor_to_file(padding_output, os.path.join(data_dir, f"golden_{rank_idx}.bin"))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -802,9 +752,7 @@ if __name__ == '__main__':
     parser.add_argument('trans_b', type=int)
     parser.add_argument('--expert', type=int, default=8)
     parser.add_argument('--ep', type=int, default=2)
-    parser.add_argument('data_dir', type=str,
-                        help='Directory to save the data files',
-                        default="./input")
+    parser.add_argument('data_dir', type=str, help='Directory to save the data files', default="./input")
     args = parser.parse_args()
 
     generate_data(args)

@@ -1,7 +1,7 @@
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This file is a part of the CANN Open Software.
-# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -10,6 +10,7 @@
 import torch
 import os
 from utils import DataType, tensor_to_file
+
 
 def gen_random_data(size, dtype):
     if dtype == torch.float16 or dtype == torch.bfloat16 or dtype == torch.float32:
@@ -20,8 +21,10 @@ def gen_random_data(size, dtype):
         print(f"Invalid dtype: {dtype}.")
         exit(1)
 
+
 def gen_golden_data():
     import argparse
+
     parser = argparse.ArgumentParser()
     parser.add_argument('kernel_name', type=str)
     parser.add_argument('out_dtype', type=DataType.from_str, choices=[DataType.FLOAT16, DataType.BF16, DataType.INT8])
@@ -31,9 +34,7 @@ def gen_golden_data():
     parser.add_argument('k', type=int)
     parser.add_argument('transA', type=int)
     parser.add_argument('transB', type=int)
-    parser.add_argument('data_dir', type=str,
-                        help='Directory to save the data files',
-                        default="./out")
+    parser.add_argument('data_dir', type=str, help='Directory to save the data files', default="./out")
     args = parser.parse_args()
     M, N, K = args.m, args.n, args.k
     data_dir = os.path.abspath(args.data_dir)
@@ -42,7 +43,6 @@ def gen_golden_data():
 
     l0c_dtype = torch.float32
     matrix_a_list = []
-    matrix_c_list = []
     for i in range(args.rank_size):
         a_gm = gen_random_data([M, K], dtype=args.out_dtype.torch_type)
         matrix_a_list.append(a_gm)
@@ -62,6 +62,7 @@ def gen_golden_data():
 
         matrix_c = torch.matmul(allgathered_a.to(l0c_dtype), b_gm.to(l0c_dtype))
         tensor_to_file(matrix_c, os.path.join(data_dir, f"golden_{i}.bin"))
+
 
 if __name__ == '__main__':
     gen_golden_data()
