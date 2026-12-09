@@ -470,7 +470,7 @@ def run_case(runtime, kernel, case):
                         ).to(src.device)
                     )
                 dst_root.view(raw_dtype).fill_(-1)
-                arguments.extend((_tensor(runtime, dst, True), _tensor(runtime, src, True)))
+                arguments.extend((_tensor(dst, True), _tensor(src, True)))
                 roots.append((dst_root, src_root, nrows, bits, slot, active))
             primary_dtype = getattr(torch, case.dtype)
             observed = torch.empty(
@@ -496,7 +496,7 @@ def run_case(runtime, kernel, case):
                         3,
                     ).to(src.device)
                 )
-            arguments.extend((_tensor(runtime, observed, True), _tensor(runtime, replacement, True)))
+            arguments.extend((_tensor(observed, True), _tensor(replacement, True)))
             scalars = [
                 tla.Int32(case.count),
                 tla.Int32((runtime.rank + 1) % runtime.world_size),

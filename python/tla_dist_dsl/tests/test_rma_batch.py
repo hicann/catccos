@@ -463,3 +463,43 @@ def test_e2e_factory_binds_dsl_modules_as_globals(monkeypatch):
         assert "tla_dist" not in fn.__code__.co_freevars
         assert fn.__globals__["tla"] is tla
         assert fn.__globals__["tla_dist"] is catccos.tla_dist
+
+
+def test_e2e_preparation_uses_current_tensor_helper_and_dynamic_layout():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    helper_source = ROOT / "tests/end_to_end/test_remote_copy_udma.py"
+    helper = next(
+        node
+        for node in ast.parse(helper_source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_tensor"
+    )
+    source = ROOT / "tests/end_to_end/test_rma_batch_udma.py"
+    prepare = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_case"
+    )
+    calls = [
+        node
+        for node in ast.walk(prepare)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_tensor"
+    ]
+    assert len(calls) == 4
+    tensors = {name: Mock() for name in ("dst", "src", "observed", "replacement")}
+    for tensor in tensors.values():
+        tensor.mark_layout_dynamic.return_value = tensor
+    namespace = dict(
+        tensors,
+        runtime=object(),
+        tla=SimpleNamespace(from_dlpack=lambda value, **kwargs: value, arch=SimpleNamespace(RowMajor=object())),
+    )
+    # Execute the real helper and actual preparation expressions without native
+    # imports or a fake runtime; argument-count and dynamic-layout errors surface.
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(helper_source), "exec"), namespace)
+    for call in calls:
+        result = eval(compile(ast.Expression(call), str(source), "eval"), namespace)
+        assert any(result is tensor for tensor in tensors.values())
+    for tensor in tensors.values():
+        tensor.mark_layout_dynamic.assert_called_once_with()
