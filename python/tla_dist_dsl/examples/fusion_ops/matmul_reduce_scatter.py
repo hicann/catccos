@@ -46,6 +46,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -59,6 +60,7 @@ from catlass import types as tla_types
 # Support direct execution from the fusion_ops directory.
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from common import SwizzleParams, TilingParams
+from common._rank_phases import RankPhases, cleanup_after, tensor_spec, validate_uid
 
 TILING = TilingParams()
 SWIZZLE = SwizzleParams()
@@ -66,7 +68,6 @@ SWIZZLE = SwizzleParams()
 WORKSPACE_STAGES = 2
 
 CONTROL_PLANE_BACKEND = "gloo"
-SHMEM_UID_BUFFER_SIZE = 512
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_CACHE_DIR = EXAMPLE_DIR / "artifacts" / "runtime-cache"
 
@@ -928,24 +929,6 @@ def dump_tlair(
     return matmul_reduce_scatter.dump_mlir(type_args=_compile_only_args(swizzle, tiling, args=args))
 
 
-def _broadcast_shmem_uid(*, rank: int, torch: Any, dist: Any) -> bytes:
-    uid_tensor = torch.zeros(SHMEM_UID_BUFFER_SIZE, dtype=torch.uint8)
-    if rank == 0:
-        unique_id = tla_dist.distributed.get_unique_id()
-        if not isinstance(unique_id, (bytes, bytearray, memoryview)):
-            raise tla_dist.distributed.ShmemRuntimeError(
-                f"ACLSHMEM unique id must be bytes-like, got {type(unique_id).__name__}"
-            )
-        uid_bytes = bytes(unique_id)
-        if not uid_bytes or len(uid_bytes) > SHMEM_UID_BUFFER_SIZE:
-            raise tla_dist.distributed.ShmemRuntimeError(
-                f"invalid ACLSHMEM unique-id size: capacity={SHMEM_UID_BUFFER_SIZE}, actual={len(uid_bytes)}"
-            )
-        uid_tensor[: len(uid_bytes)].copy_(torch.tensor(list(uid_bytes), dtype=torch.uint8))
-    dist.broadcast(uid_tensor, src=0)
-    return bytes(uid_tensor.tolist())
-
-
 def run(
     args: argparse.Namespace,
     *,
@@ -958,223 +941,245 @@ def run(
 ) -> int:
     import torch
     import torch.distributed as dist
-    import torch_npu  # noqa: F401
 
-    rank, world_size, local_rank = _launch_context(args)
-    shard_m = args.m // world_size
-    if synchronize_launches and warmup_iters < 1:
-        raise ValueError("synchronized launches require at least one warmup iteration")
-
-    _validate_swizzle(SWIZZLE, world_size)
-    _validate_tiling(tiling, SWIZZLE, world_size)
-    torch.npu.set_device(local_rank)
+    rank = int(os.environ.get("RANK", args.rank))
+    world_size = int(os.environ.get("WORLD_SIZE", args.world_size))
+    if world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError("world_size must be positive and rank must be in [0, world_size)")
     dist.init_process_group(
         backend=CONTROL_PLANE_BACKEND,
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=300),
     )
-    shmem_runtime = None
-    try:
-        tla_dist.distributed.configure_store_tls(False, "")
-        unique_id = _broadcast_shmem_uid(rank=rank, torch=torch, dist=dist)
-        shmem_runtime = tla_dist.distributed.ShmemRuntime(
-            uid=unique_id,
-            rank=rank,
-            world_size=world_size,
-            heap_size=args.heap_size,
-            device_id=local_rank,
-        ).initialize()
+    phases = RankPhases(dist, world_size)
+    initialized = False
+    workspaces = []
 
+    def prepare_device():
+        import torch_npu  # noqa: F401
+
+        _, _, device = _launch_context(args)
+        if synchronize_launches and warmup_iters < 1:
+            raise ValueError("synchronized launches require at least one warmup iteration")
+        if args.heap_size <= 0:
+            raise ValueError("heap size must be positive")
+        _validate_swizzle(SWIZZLE, world_size)
         # torch_npu owns ACL and the current launch stream in this example.
-        # Avoid a second tla.initialize()/finalize() lifecycle, which would
-        # finalize ACL before torch_npu exits.
-        device_properties = torch.npu.get_device_properties(int(local_rank))
-        available_aics = int(device_properties.cube_core_num)
-        aic_count = available_aics if args.block_num == -1 else args.block_num
-        if aic_count > available_aics:
+        torch.npu.set_device(device)
+        available_aics = int(torch.npu.get_device_properties(device).cube_core_num)
+        cores = available_aics if args.block_num == -1 else args.block_num
+        if cores > available_aics:
             raise ValueError("block_num exceeds the device's AIC count")
-        pe_aic_counts: list[int | None] = [None] * world_size
-        dist.all_gather_object(pe_aic_counts, aic_count)
-        if any(pe_aic_count != aic_count for pe_aic_count in pe_aic_counts):
-            raise RuntimeError(
-                f"all ranks must expose the same AIC count for symmetric workspace scheduling, got {pe_aic_counts}"
+        _validate_tiling(tiling, SWIZZLE, world_size, cores)
+        import shmem
+
+        return shmem, device, cores
+
+    def cleanup():
+        if initialized and phases.usable:
+            phases.run("device completion before free", torch.npu.synchronize, uncertain_on_error=True)
+            for workspace in reversed(workspaces):
+                phases.run(
+                    "aclshmem_free_tensor",
+                    shmem.aclshmem_free_tensor,
+                    workspace,
+                    uncertain_on_error=True,
+                )
+            phases.status("aclshmem_finalize", shmem.aclshmem_finalize, uncertain_on_error=True)
+
+    with cleanup_after(dist.destroy_process_group), cleanup_after(cleanup):
+        shmem, local_rank, aic_count = phases.run("device and SHMEM setup", prepare_device)
+        workspace_shape = _workspace_shape(tiling, aic_count)
+        phases.agree(
+            "launch configuration",
+            (
+                args.m,
+                args.n,
+                args.k,
+                args.dtype_a,
+                args.dtype_b,
+                args.dtype_c,
+                args.layout_a,
+                args.layout_b,
+                args.heap_size,
+                aic_count,
+                tiling,
+                warmup_iters,
+                repeat_iters,
+                synchronize_launches,
+            ),
+        )
+        phases.status("set_conf_store_tls", lambda: shmem.set_conf_store_tls(False, ""))
+        uid = phases.run("aclshmem_get_unique_id", lambda: shmem.aclshmem_get_unique_id() if rank == 0 else None)
+        uid = phases.broadcast(uid)
+        phases.run("validate SHMEM unique ID", lambda: validate_uid(uid))
+        phases.status(
+            "aclshmem_init_using_unique_id",
+            lambda: shmem.aclshmem_init_using_unique_id(rank, world_size, args.heap_size, uid),
+            uncertain_on_error=True,
+        )
+        initialized = True
+        shard_m = args.m // world_size
+
+        def prepare_inputs():
+            print(
+                f"rank={rank} local_rank={local_rank} "
+                f"mnk=({args.m},{args.n},{args.k}) "
+                f"layout={args.layout_a}/{args.layout_b} "
+                f"dtype={args.dtype_a}/{args.dtype_b}/{args.dtype_c} "
+                f"aic_count={aic_count} "
+                f"blocks_per_comm={aic_count * tiling.comm_interval} "
+                f"symmetric_workspace_shape={workspace_shape}",
+                flush=True,
             )
-        _validate_tiling(tiling, SWIZZLE, world_size, aic_count)
-        blocks_per_comm = aic_count * tiling.comm_interval
-        symmetric_workspace_m, workspace_n = _workspace_shape(tiling, aic_count)
-        print(
-            f"rank={rank} local_rank={local_rank} "
-            f"mnk=({args.m},{args.n},{args.k}) "
-            f"layout={args.layout_a}/{args.layout_b} "
-            f"dtype={args.dtype_a}/{args.dtype_b}/{args.dtype_c} "
-            f"aic_count={aic_count} "
-            f"blocks_per_comm={blocks_per_comm} "
-            "symmetric_workspace_shape="
-            f"({symmetric_workspace_m}, {workspace_n})",
-            flush=True,
-        )
+            torch.npu.manual_seed(args.seed + rank)
+            dtypes = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
+            a = torch.empty((args.m, args.k), dtype=dtypes[args.dtype_a], device="npu")
+            b = torch.empty((args.k, args.n), dtype=dtypes[args.dtype_b], device="npu")
+            a.uniform_(-1.0, 1.0)
+            b.uniform_(-1.0, 1.0)
+            output = torch.zeros((shard_m, args.n), dtype=dtypes[args.dtype_c], device="npu")
+            return a, b, output
 
-        torch.npu.manual_seed(args.seed + rank)
-        dtypes = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
-        a = torch.empty((args.m, args.k), dtype=dtypes[args.dtype_a], device="npu")
-        b = torch.empty((args.k, args.n), dtype=dtypes[args.dtype_b], device="npu")
-        a.uniform_(-1.0, 1.0)
-        b.uniform_(-1.0, 1.0)
-        symmetric_workspace = shmem_runtime.symmetric_tensor(
-            (symmetric_workspace_m, workspace_n),
-            torch.float32,
-        )
-        output = torch.zeros((shard_m, args.n), dtype=dtypes[args.dtype_c], device="npu")
+        a, b, output = phases.run("input preparation", prepare_inputs)
+        workspace_spec = phases.run("workspace preflight", lambda: tensor_spec(torch, workspace_shape, torch.float32))
+        phases.agree("symmetric workspace", workspace_spec)
 
-        ta = _to_tla(a, args.layout_a)
-        tb = _to_tla(b, args.layout_b)
-        tworkspace = _to_tla(symmetric_workspace)
-        tout = _to_tla(output)
-        rank_arg = tla.Int32(rank)
-        world_arg = tla.Int32(world_size)
-        cache_dir = str(Path(args.cache_dir).expanduser().resolve())
+        def allocate_workspace():
+            workspaces.append(shmem.aclshmem_create_tensor(workspace_shape, dtype=torch.float32, device_id=local_rank))
 
-        compile_args = (
-            matmul_reduce_scatter,
-            ta,
-            tb,
-            tworkspace,
-            tout,
-            rank_arg,
-            world_arg,
-            tiling,
-            SWIZZLE,
-        )
-        with patch.dict(
-            os.environ,
-            CATLASS_DSL_CACHE_DIR=cache_dir,
-            CATLASS_DSL_FORCE_RECOMPILE="1" if rank == 0 and args.force_recompile else "0",
-        ):
-            bc_compile.init()
-            if rank == 0:
-                artifact = tla_dist.compile(*compile_args)
+        phases.run("aclshmem_create_tensor", allocate_workspace, uncertain_on_error=True)
 
-            # Serialize access to the shared on-disk compilation cache.
-            dist.barrier()
-            if rank != 0:
-                artifact = tla_dist.compile(*compile_args)
-
-        # Each rank issues exactly warmup_iters + repeat_iters target kernels.
-        torch.npu.synchronize()
-        if synchronize_launches:
-            # Load the compiled binary in the first warmup, before graph capture.
-            # The remaining calls replay a graph containing both the device
-            # barrier and kernel, so Python launch delay cannot fall between them.
-            shmem_runtime.barrier_all()
-            artifact(
-                ta,
-                tb,
-                tworkspace,
-                tout,
-                rank_arg,
-                world_arg,
+        def prepare_launch_args():
+            return (
+                _to_tla(a, args.layout_a),
+                _to_tla(b, args.layout_b),
+                _to_tla(workspaces[0]),
+                _to_tla(output),
+                tla.Int32(rank),
+                tla.Int32(world_size),
                 tiling,
                 SWIZZLE,
-                block_num=aic_count,
             )
-            torch.npu.synchronize()
-            dist.barrier()
-            launch_stream = torch.npu.Stream()
-            launch_graph = torch.npu.NPUGraph()
-            with torch.npu.graph(launch_graph, stream=launch_stream, capture_error_mode="relaxed"):
-                shmem_runtime.barrier_all_on_stream(launch_stream.npu_stream)
-                artifact(
-                    ta,
-                    tb,
-                    tworkspace,
-                    tout,
-                    rank_arg,
-                    world_arg,
-                    tiling,
-                    SWIZZLE,
-                    block_num=aic_count,
-                    stream=launch_stream.npu_stream,
-                )
-            dist.barrier()
-            for _ in range(warmup_iters + repeat_iters - 1):
+
+        launch_args = phases.run("create DSL tensor views", prepare_launch_args)
+
+        def compile_kernel(force_recompile):
+            with patch.dict(
+                os.environ,
+                CATLASS_DSL_CACHE_DIR=str(Path(args.cache_dir).expanduser().resolve()),
+                CATLASS_DSL_FORCE_RECOMPILE="1" if force_recompile else "0",
+            ):
+                bc_compile.init()
+                return tla_dist.compile(matmul_reduce_scatter, *launch_args)
+
+        # Let rank 0 populate the common cache. Propagate its error before peers try it.
+        artifact = phases.run("rank 0 compilation", lambda: compile_kernel(args.force_recompile) if rank == 0 else None)
+        peer_artifact = phases.run("peer compilation", lambda: compile_kernel(False) if rank != 0 else None)
+        if rank != 0:
+            artifact = peer_artifact
+
+        def launch():
+            phases.run(
+                "kernel submission",
+                lambda: artifact(*launch_args, block_num=aic_count),
+                uncertain_on_error=True,
+            )
+            phases.run("kernel completion", torch.npu.synchronize, uncertain_on_error=True)
+
+        phases.run("input synchronization", torch.npu.synchronize, uncertain_on_error=True)
+        if synchronize_launches:
+            # Load the compiled binary before capturing the barrier and kernel.
+            phases.run("aclshmem_barrier_all", shmem.aclshmem_barrier_all, uncertain_on_error=True)
+            launch()
+
+            def prepare_graph():
+                stream = torch.npu.Stream()
+                handle = int(stream.npu_stream)
+                if handle <= 0:
+                    raise ValueError("graph stream must have a positive ACL stream handle")
+                return torch.npu.NPUGraph(), stream, handle
+
+            launch_graph, launch_stream, stream_handle = phases.run("prepare graph", prepare_graph)
+
+            def capture():
+                with torch.npu.graph(launch_graph, stream=launch_stream, capture_error_mode="relaxed"):
+                    shmem.aclshmemx_barrier_all_on_stream(stream_handle)
+                    artifact(*launch_args, block_num=aic_count, stream=stream_handle)
+
+            phases.run("graph capture", capture, uncertain_on_error=True)
+
+            def replay():
                 with torch.npu.stream(launch_stream):
                     launch_graph.replay()
-                launch_stream.synchronize()
+
+            for _ in range(warmup_iters + repeat_iters - 1):
+                phases.run("graph replay submission", replay, uncertain_on_error=True)
+                phases.run("graph replay completion", launch_stream.synchronize, uncertain_on_error=True)
         else:
             for _ in range(warmup_iters + repeat_iters):
-                shmem_runtime.barrier_all()
-                artifact(
-                    ta,
-                    tb,
-                    tworkspace,
-                    tout,
-                    rank_arg,
-                    world_arg,
-                    tiling,
-                    SWIZZLE,
-                    block_num=aic_count,
-                )
-                torch.npu.synchronize()
-        dist.barrier()
+                phases.run("aclshmem_barrier_all", shmem.aclshmem_barrier_all, uncertain_on_error=True)
+                launch()
 
-        local_a = a.float().cpu()
-        local_b = b.float().cpu()
-        all_a = [torch.empty_like(local_a) for _ in range(world_size)]
-        all_b = [torch.empty_like(local_b) for _ in range(world_size)]
-        dist.all_gather(all_a, local_a)
-        dist.all_gather(all_b, local_b)
-        expected_full = sum(pe_a @ pe_b for pe_a, pe_b in zip(all_a, all_b))
-        expected = expected_full[
-            rank * shard_m : (rank + 1) * shard_m,
-            :,
-        ]
-        actual = output.cpu()
-        difference = actual - expected
-        max_abs_error = float(difference.abs().max())
-        passed = bool(torch.allclose(actual, expected, rtol=1 / 64, atol=1 / 16))
-
-        # Serialize matrix output across ranks so concurrent torchrun workers do
-        # not interleave rows and make the numerical result difficult to read.
-        for print_rank in range(world_size):
-            dist.barrier()
-            if rank == print_rank:
-                if print_tensors:
-                    print(f"rank={rank} actual output:\n{actual}", flush=True)
-                    print(f"rank={rank} expected output:\n{expected}", flush=True)
-                    print(f"rank={rank} actual - expected:\n{difference}", flush=True)
-                print(
-                    f"rank={rank} passed={passed} "
-                    f"max_abs_error={max_abs_error:.6g} "
-                    f"kernel.o={artifact.kernel_binary_path}",
-                    flush=True,
-                )
-        if result_dir is not None:
-            result_dir.mkdir(parents=True, exist_ok=True)
-            (result_dir / f"rank_{rank}.json").write_text(
-                json.dumps(
-                    {
-                        "rank": rank,
-                        "world_size": world_size,
-                        "passed": passed,
-                        "max_abs_error": max_abs_error,
-                        "aic_count": aic_count,
-                        "warmup_iters": warmup_iters,
-                        "repeat_iters": repeat_iters,
-                        "kernel_name": "matmul_reduce_scatter",
-                        "kernel_binary": str(artifact.kernel_binary_path),
-                    },
-                    indent=2,
-                )
+        def prepare_reference():
+            local_a, local_b = a.float().cpu(), b.float().cpu()
+            return (
+                local_a,
+                local_b,
+                [torch.empty_like(local_a) for _ in range(world_size)],
+                [torch.empty_like(local_b) for _ in range(world_size)],
             )
-        dist.barrier()
+
+        local_a, local_b, all_a, all_b = phases.run("prepare CPU reference", prepare_reference)
+        phases.run("gather A", lambda: dist.all_gather(all_a, local_a), uncertain_on_error=True)
+        phases.run("gather B", lambda: dist.all_gather(all_b, local_b), uncertain_on_error=True)
+
+        def compare():
+            expected_full = sum(pe_a @ pe_b for pe_a, pe_b in zip(all_a, all_b))
+            expected = expected_full[rank * shard_m : (rank + 1) * shard_m, :]
+            actual = output.cpu()
+            difference = actual - expected
+            passed = bool(torch.allclose(actual, expected, rtol=1 / 64, atol=1 / 16))
+            return actual, expected, difference, float(difference.abs().max()), passed
+
+        actual, expected, difference, max_abs_error, passed = phases.run("result comparison", compare)
+
+        def report():
+            if print_tensors:
+                print(f"rank={rank} actual output:\n{actual}", flush=True)
+                print(f"rank={rank} expected output:\n{expected}", flush=True)
+                print(f"rank={rank} actual - expected:\n{difference}", flush=True)
+            print(
+                f"rank={rank} passed={passed} max_abs_error={max_abs_error:.6g} kernel.o={artifact.kernel_binary_path}",
+                flush=True,
+            )
+            if result_dir is not None:
+                result_dir.mkdir(parents=True, exist_ok=True)
+                (result_dir / f"rank_{rank}.json").write_text(
+                    json.dumps(
+                        {
+                            "rank": rank,
+                            "world_size": world_size,
+                            "passed": passed,
+                            "max_abs_error": max_abs_error,
+                            "aic_count": aic_count,
+                            "warmup_iters": warmup_iters,
+                            "repeat_iters": repeat_iters,
+                            "kernel_name": "matmul_reduce_scatter",
+                            "kernel_binary": str(artifact.kernel_binary_path),
+                        },
+                        indent=2,
+                    )
+                )
+
+        def report_rank(print_rank):
+            if rank == print_rank:
+                report()
+
+        for print_rank in range(world_size):
+            phases.run(f"report rank {print_rank} result", report_rank, print_rank)
         return 0 if passed else 1
-    finally:
-        try:
-            # Release SHMEM while torch_npu still owns a live device context.
-            if shmem_runtime is not None:
-                shmem_runtime.finalize()
-        finally:
-            dist.destroy_process_group()
 
 
 def _argument_parser() -> argparse.ArgumentParser:
@@ -1207,11 +1212,11 @@ def _argument_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = _argument_parser()
     args = parser.parse_args()
-    try:
-        _launch_context(args)
-    except ValueError as exc:
-        parser.error(str(exc))
     if args.dump_tlair:
+        try:
+            _launch_context(args)
+        except ValueError as exc:
+            parser.error(str(exc))
         print(dump_tlair(args=args))
         return 0
     return run(args)
