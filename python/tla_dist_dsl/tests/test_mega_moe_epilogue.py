@@ -84,7 +84,7 @@ def quant_probe(
             )
 
 
-def _run_probe(device, cache):
+def _run_probe(device):
     import torch
     import torch_npu  # noqa: F401
 
@@ -125,12 +125,10 @@ def _run_probe(device, cache):
         scales = torch.full((rows + 3, scale_stride), 0xA5, dtype=torch.uint8).npu()
         views = [upstream._to_tla(x) for x in (inp_npu, out, scales)]
         args = (*views, tla.Int32(rows), tla.Int32(width))
-        artifact = upstream.tla_dist.compile(
+        artifact = tla.compile(
             quant_probe,
             *args,
             scale_stride,
-            arch_scope="aic.c310",
-            cache_dir=str(cache),
             **upstream.COMPILE_OPTIONS,
         )
         artifact(*args, block_num=1)
@@ -153,11 +151,12 @@ def test_tile_quantization(tmp_path):
     if device is None:
         pytest.skip("set MEGAMOE_NPU_DEVICE to validate DSL tile MX quant")
     subprocess.run(
-        [sys.executable, str(Path(__file__)), device, str(tmp_path)],
+        [sys.executable, str(Path(__file__)), device],
+        env={**os.environ, "CATLASS_DSL_CACHE_DIR": str(tmp_path)},
         check=True,
         timeout=180,
     )
 
 
 if __name__ == "__main__":
-    _run_probe(sys.argv[1], Path(sys.argv[2]))
+    _run_probe(sys.argv[1])

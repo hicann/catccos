@@ -138,8 +138,8 @@ def test_frontend_contains_all_stages_in_one_mix_kernel(tokens):
     assert "x" not in mega_moe.TENSOR_NAMES
     assert "input_pack_" not in ir
     assert ir.count("tla.func @") + ir.count('"tla.func"()') == 1
-    assert '"tla_dist.barrier_all"' not in ir
-    assert ir.count('"tla_dist.shmem_ptr"') == (1 if tokens <= 256 else 2)
+    assert "tla_dist.barrier_all" not in ir
+    assert ir.count("tla_dist.shmem_ptr") == (1 if tokens <= 256 else 2)
     assert "megamoe_cast_fp32_bf16_rint" not in ir
     assert "megamoe_create_route_indices" not in ir
     assert "megamoe_sync_mixed" not in ir
@@ -172,24 +172,20 @@ def test_frontend_contains_all_stages_in_one_mix_kernel(tokens):
         "combine_meta_loaded",
         "unpermute_weights_loaded",
         "tla.mmad_mx",
-        '"tla_dist.get_nbi"',
-        '"tla_dist.put_nbi"',
+        "tla_dist.get_nbi ",
+        "tla_dist.put_nbi ",
     ):
         assert stage in ir
 
 
 @pytest.mark.parametrize("tokens", [256, 257])
-def test_native_mix_compile(tokens, tmp_path):
-    from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-
-    if resolve_tla_dist_compile() is None or shutil.which("bishengir-compile") is None:
+def test_native_mix_compile(tokens, kernel_cache):
+    if shutil.which("bishengir-compile") is None:
         pytest.skip("native CANN/DSL toolchain required")
     layout = small_layout(tokens=tokens, hidden=576, intermediate=384)
     artifact = mega_moe.tla_dist.compile(
         mega_moe.mega_moe,
         *mega_moe._fake_args(layout),
-        arch_scope="aic.c310",
-        cache_dir=str(tmp_path),
         **mega_moe.COMPILE_OPTIONS,
     )
     assert artifact.kernel_binary_path.is_file()

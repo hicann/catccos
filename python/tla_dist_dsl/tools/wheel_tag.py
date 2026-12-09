@@ -1,0 +1,27 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
+"""Tag the CATCCOS wheel for its native Python extension and host platform."""
+
+import sysconfig
+from pathlib import Path
+
+from hatchling.builders.hooks.plugin.interface import BuildHookInterface
+from packaging.tags import sys_tags
+
+
+class NativeWheelTag(BuildHookInterface):
+    def initialize(self, version, build_data):
+        native_dir = Path(self.root) / "csrc/mlir/build/python/catccos/tla_dist"
+        suffix = sysconfig.get_config_var("EXT_SUFFIX")
+        if not (native_dir / f"_pipeline{suffix}").is_file():
+            raise RuntimeError("Run build.sh with the wheel's Python interpreter before packaging CATCCOS.")
+        tag = next(sys_tags())
+        platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        build_data["pure_python"] = False
+        build_data["tag"] = f"{tag.interpreter}-{tag.abi}-{platform}"

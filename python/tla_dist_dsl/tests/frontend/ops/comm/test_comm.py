@@ -79,7 +79,13 @@ def _ir(
 
 
 def _copy_line(text):
-    return next(line for line in text.splitlines() if '"tla_dist.get_nbi"' in line or '"tla_dist.put_nbi"' in line)
+    names = ("tla_dist.get_nbi ", "tla_dist.put_nbi ")
+    return next(line for line in text.splitlines() if line.lstrip().startswith(names))
+
+
+def _operands(line):
+    operands = line.split(None, 1)[1].partition("{")[0]
+    return [operand.strip() for operand in operands.split(",")]
 
 
 def test_public_communication_exports():
@@ -92,16 +98,15 @@ def test_public_communication_exports():
     for name in ("RemoteCopyParams", "MTERemoteCopyParams", "UDMARemoteCopyParams", "RDMARemoteCopyParams"):
         assert name in tla_dist.params.__all__
         assert not hasattr(tla_dist, name)
-    assert "arch" in tla_dist.__all__
-    assert tla_dist.arch is tla.arch
+    for name in ("arch", "kernel", "copy", "fp32", "from_dlpack"):
+        assert name not in tla_dist.__all__
+        assert not hasattr(tla_dist, name)
     assert not hasattr(tla_dist, "comm")
     assert not hasattr(tla_dist, "remote_get_gm_to_gm")
     assert not hasattr(tla_dist, "remote_store_bypass")
-    assert tla_dist.fp32 is tla.Float32
-    assert tla_dist.params.CopyUbToGmParams is tla.params.CopyUbToGmParams
-    assert tla_dist.params.AtomicMode is tla.params.AtomicMode
+    for name in ("CopyParams", "CopyUbToGmParams", "AtomicMode"):
+        assert not hasattr(tla_dist.params, name)
     assert not hasattr(tla_dist, "remote_copy")
-    assert tla_dist.params.CopyParams is tla.params.CopyParams
     assert tuple(inspect.signature(tla_dist.quiet).parameters) == ("pe", "params", "loc")
 
 
@@ -110,7 +115,7 @@ def test_public_communication_exports():
 def test_mte_gm_to_gm_uses_explicit_event_id(mode, event_id, expected):
     text = _ir(mode=mode, event_id=event_id)
     line = _copy_line(text)
-    assert f'"tla_dist.{mode}_nbi"' in line
+    assert f"tla_dist.{mode}_nbi " in line
     assert 'transport = "mte"' in line
     assert f"event_id = {expected} : i32" in line
     assert "operandSegmentSizes" not in text
@@ -189,9 +194,9 @@ def test_mte_routes_accept_matching_explicit_mode(src_space, dst_space, requeste
         mode=requested,
     )
     line = _copy_line(text)
-    assert f'"tla_dist.{requested}_nbi"' in line
+    assert f"tla_dist.{requested}_nbi " in line
     assert "event_id" not in line
-    assert line.rstrip().endswith(", i32) -> ()")
+    assert line.rstrip().endswith(", i32, i32")
 
 
 @pytest.mark.parametrize(
@@ -301,7 +306,7 @@ def test_typed_remote_copy_routes(dtype, route):
         mode="put" if route == "put" else "get",
     )
     direction = "put" if route == "put" else "get"
-    assert f'"tla_dist.{direction}_nbi"' in text
+    assert f"tla_dist.{direction}_nbi " in text
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
@@ -318,7 +323,7 @@ def test_non_atomic_bf16_gm_to_gm(mode, transport):
         )
     )
     assert copy.count("!tla.ptr<bf16, gm") == 2
-    assert f'"tla_dist.{mode}_nbi"' in copy
+    assert f"tla_dist.{mode}_nbi " in copy
     assert f'transport = "{transport}"' in copy
     assert "atomic_add" not in copy
     assert ("!tla.ptr<bf16, ub" if transport == "mte" else "!tla.ptr<f32, ub") in copy
@@ -471,7 +476,7 @@ def test_quiet_frontend(transport):
             tla_dist.quiet(pe, params)
 
     text = kernel.dump_mlir(type_args=(_tensor(space=tla.AddressSpace.ub), tla.Int32(1)))
-    line = next(line for line in text.splitlines() if '"tla_dist.quiet"' in line)
+    line = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
     assert f'transport = "{transport}"' in line
     assert ("event_id = 2 : i32" in line) == (transport == "rdma")
     assert tla_dist.quiet.__name__ in tla_dist.__all__
@@ -523,9 +528,9 @@ def test_copy_and_quiet_select_the_same_qp(transport, dynamic):
         type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(1), tla.Int32(0))
     )
     copy = _copy_line(text)
-    qp_operand = copy.split("(", 1)[1].split(")", 1)[0].split(",")[3].strip()
-    quiet = next(line for line in text.splitlines() if '"tla_dist.quiet"' in line)
-    quiet_qp = quiet.split("(", 1)[1].split(")", 1)[0].split(",")[1].strip()
+    qp_operand = _operands(copy)[3]
+    quiet = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
+    quiet_qp = _operands(quiet)[1]
     if dynamic:
         assert quiet_qp == qp_operand
         assert "arith.addi" in text
@@ -560,7 +565,7 @@ def test_nbi_selects_direction_and_transport(direction, params_type, transport):
         type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(1), tla.Int32(0))
     )
     line = _copy_line(ir)
-    assert f'"tla_dist.{direction}_nbi"' in line
+    assert f"tla_dist.{direction}_nbi " in line
     assert "mode =" not in line
     assert "wqe_pipe" not in line
     assert f'transport = "{transport}"' in line
@@ -622,7 +627,8 @@ def test_collective_team_and_world_routes():
         ("barrier_all", ""),
     ):
         assert any(
-            f'"tla_dist.{op}"' in line and (f'transport = "{attr}"' in line if attr else "transport" not in line)
+            line.strip().partition(" ")[0] == f"tla_dist.{op}"
+            and (f'transport = "{attr}"' in line if attr else "transport" not in line)
             for line in ir.splitlines()
         )
 

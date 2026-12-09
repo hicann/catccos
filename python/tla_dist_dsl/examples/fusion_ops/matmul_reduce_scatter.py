@@ -48,11 +48,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 # Import TLA_DIST first so it bootstraps the pinned Catlass package and unified
 # native type bridge before the compute DSL is imported directly.
-from catccos import tla_dist
-from catlass import tla
+from catccos import tla_dist  # isort: skip
+from catlass import bc_compile, tla
 from catlass import types as tla_types
 
 # Support direct execution from the fusion_ops directory.
@@ -679,7 +680,7 @@ def matmul_reduce_scatter(
             # All ranks publish this round's remote workspace blocks and
             # finish their direct local-GM stores before remote reads/adds.
             tla.pipe_barrier(tla.pipes.ALL)
-            tla_dist.barrier_all()
+            tla_dist.sync_all("mte")
 
             blocks_this_rank = min(
                 blocks_per_comm_in_rank,
@@ -778,7 +779,7 @@ def matmul_reduce_scatter(
 
             # No rank may overwrite a slot until every PE has read it.
             tla.pipe_barrier(tla.pipes.ALL)
-            tla_dist.barrier_all()
+            tla_dist.sync_all("mte")
             if comm_idx + WORKSPACE_STAGES < comm_loops:
                 if stage_id == 0:
                     tla.cross_core_set_flag(aiv_to_aic_stage_0, tla.pipes.MTE3)
@@ -1044,25 +1045,19 @@ def run(
             tiling,
             SWIZZLE,
         )
-        compile_kwargs = {
-            "arch_scope": "aic.c310",
-            "cache_dir": cache_dir,
-        }
-        if rank == 0:
-            artifact = tla_dist.compile(
-                *compile_args,
-                **compile_kwargs,
-                force_recompile=args.force_recompile,
-            )
+        with patch.dict(
+            os.environ,
+            CATLASS_DSL_CACHE_DIR=cache_dir,
+            CATLASS_DSL_FORCE_RECOMPILE="1" if rank == 0 and args.force_recompile else "0",
+        ):
+            bc_compile.init()
+            if rank == 0:
+                artifact = tla_dist.compile(*compile_args)
 
-        # Serialize access to the shared on-disk compilation cache.
-        dist.barrier()
-        if rank != 0:
-            artifact = tla_dist.compile(
-                *compile_args,
-                **compile_kwargs,
-                force_recompile=False,
-            )
+            # Serialize access to the shared on-disk compilation cache.
+            dist.barrier()
+            if rank != 0:
+                artifact = tla_dist.compile(*compile_args)
 
         # Each rank issues exactly warmup_iters + repeat_iters target kernels.
         torch.npu.synchronize()

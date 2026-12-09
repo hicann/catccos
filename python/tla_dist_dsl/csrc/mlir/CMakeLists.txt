@@ -106,8 +106,7 @@ add_subdirectory("${CATLASS_TLA_DSL_ROOT}/csrc/mlir"
 set(TLA_DIST_PYTHON_OUTPUT_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/python/catccos/tla_dist")
 file(MAKE_DIRECTORY "${TLA_DIST_PYTHON_OUTPUT_DIR}")
-# CATCCOS lowering is an executable-only extension. Remove native modules from
-# earlier builds so they cannot be packaged or loaded beside Catlass's bridge.
+# Remove obsolete standalone type/compiler bridges from in-place builds.
 file(GLOB TLA_DIST_STALE_NATIVE_BRIDGES
      "${TLA_DIST_PYTHON_OUTPUT_DIR}/_tla_type_bridge_native*"
      "${TLA_DIST_PYTHON_OUTPUT_DIR}/_tla_dist_type_bridge_native*"
@@ -162,7 +161,7 @@ add_subdirectory(bc)
 add_subdirectory(lib)
 add_subdirectory(tools/tla_dist-compile)
 
-add_custom_target(tla_dist-compiler DEPENDS TlaDistCompile)
+add_custom_target(tla_dist-compiler DEPENDS TlaDistCompile _pipeline)
 if(TARGET tla_dist_shmem_bitcode)
   add_dependencies(tla_dist-compiler tla_dist_shmem_bitcode)
 endif()

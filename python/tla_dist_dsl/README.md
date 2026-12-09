@@ -119,10 +119,9 @@ scratch for GM→GM copies and RDMA quiet. MTE GM↔UB copies omit both. Control
 workspaces may use UInt8. RDMA/UDMA lowering checks the scratch tile's 32 B
 alignment and contiguous capacity; the caller manages its lifetime.
 
-Immediately before CATLASS flag lowering, CATCCOS reserves the specified ID in
-every direction listed above by inserting unused `tla.flag` declarations.
-CATLASS's existing allocator skips these IDs for automatic flags, then removes
-the declarations without emitting set/wait instructions. Communication lowering
+Before lowering communication operations, CATCCOS records reserved event IDs
+by pipe direction on the module. The CATLASS flag allocator skips those IDs
+when assigning automatic flags. Communication lowering
 passes the integer ID directly to the device helper. Explicit reuse of the same
 direction and ID remains the caller's responsibility; CATCCOS does not check it.
 
@@ -139,7 +138,7 @@ All communication operations require a `tla.vector()` region. For example:
 copy_done = tla.flag("copy_done", tla.pipes.MTE3, tla.pipes.MTE2)
 with tla.vector():
     params = tla_dist.params.MTERemoteCopyParams(
-        atomic_mode=tla_dist.params.AtomicMode.ADD, ub_workspace=scratch, event_id=0
+        atomic_mode=tla.params.AtomicMode.ADD, ub_workspace=scratch, event_id=0
     )
     tla_dist.get_nbi(dst, src, pe, params)
     tla.set_flag(copy_done)
@@ -156,9 +155,8 @@ buffers, or notifying a PUT receiver.
 
 Use `catccos.tla_dist.compile`
 to lower communication operations and launch with `block_num=<AIC count>`.
-Supply kernel arguments either positionally/by keyword or through explicit
-`type_args`, without mixing the two forms. Compile options such as `cache` and
-`options` can accompany either form.
+Pass kernel samples positionally or by keyword, as with `tla.compile`. For an
+existing sequence of samples, use `tla_dist.compile(kernel, *samples)`.
 The example retains two-stage workspace and compute buffers, AIC/AIV
 handshakes, M/N/K tails, dynamic tensor arguments, and tiling/swizzle parameters
 from the reference branch. Parameters are in `examples/common/params.py`.
@@ -204,6 +202,14 @@ bash build.sh
 python -m pip install -e .
 ```
 
+Use `catlass.tla.compile` for pure compute kernels. Use `catccos.tla_dist.compile`
+when the specialized frontend IR contains a `tla_dist` operation. This entry
+enables the communication passes and supplies the matching SHMEM bitcode to
+`hivmc-a5`. Both entries infer the core type
+from lowering and read `CATLASS_DSL_CACHE`, `CATLASS_DSL_CACHE_DIR`,
+`CATLASS_DSL_FORCE_RECOMPILE` and `CATLASS_DSL_PRINT_IR` from the environment.
+Set these before starting Python so CATLASS initializes bitcode in the selected cache.
+
 CATCCOS reads RDMA settings from the selected SHMEM source tree. The default
 is `3rdparty/shmem`; select a third-party SHMEM tree with:
 
@@ -229,13 +235,11 @@ GET/PUT, quiet, sync and barrier helpers. Lowering these operations reports `RDM
 build`. CMake tracks both SHMEM configuration files and reruns configuration
 when they change. `TLA_DIST_RDMA_BACKEND` is an internal detected value.
 
-`build.sh` selects pybind11 from the active Python package for both CMake
-builds, avoiding a conflicting Conda prefix installation. It first
-builds/installs Catlass's bundled `catlass._mlir` and `_tla_type_bridge_native.so`, then
-builds `TlaDistCompile` and the communication bitcode. Compute templates are
-generated with the pinned Catlass's `bc_compile` helpers during the CMake build. CATCCOS does not load a
-second native MLIR bridge into Python; it exchanges MLIR text with the compiler
-subprocess. The extension uses private interfaces of the pinned Catlass DSL.
+Install the CATLASS wheel built from the pinned submodule together with the
+CATCCOS wheel. The native communication extension uses that CATLASS MLIR runtime.
+By default CATCCOS passes the live module to the CATLASS bridge. The bridge extracts the
+launch ABI and metadata for Python. Use `TlaDistCompile input.mlir -o lowered.mlir`
+for file-based lowering.
 
 Install the SHMEM Python package from the current submodule.
 `ShmemRuntime(transport="rdma"/"udma", qp_num=1)` converts UID bytes with
@@ -276,11 +280,10 @@ if status != 0:
 The application owns the SHMEM allocations and calls `shmem.aclshmem_finalize()`
 after all ranks finish communication and release their symmetric buffers.
 
-The build packages normal and icache templates for AIC, AIV, and mixed AIV.
-`TlaDistCompile` reports which cores issue `tla.arch.icache_prefetch`
-after lowering. The Python compiler selects the icache template for each
-issuing core. A core that only queries prefetch status uses the normal template.
-The mixed AIV template uses
+CATLASS selects the per-core templates, including the print and icache variants.
+For communication kernels, CATCCOS adds one packaged device bitcode file to
+`hivmc-a5 --link-aicore-bitcode`: `shmem.aiv.c310.bc` for AIV or
+`shmem.mix_aiv.c310.bc` for MIX. The mixed-AIV SHMEM bitcode uses
 `-D__CCE_AICORE_ENABLE_MIX__=1` to select SHMEM hardware synchronization through
 `AscendC::SyncAll<true>()` while retaining ordinary AIV code generation and
 plain C ABI exports. The final HIVMC invocation performs mixed-kernel code
@@ -294,8 +297,7 @@ the pinned Catlass submodule. A shared `CATLASS_DSL_PREBUILT_ASCENDNPU_IR`
 override is available for a matching external build and forwarded to Catlass's source/install settings; these can also be
 set individually with `CATLASS_DSL_ASCENDNPU_IR_ROOT` and
 `CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR`. Set `TLA_DIST_DSL_COMPILE` for an external compiler
-executable or `TLA_DIST_DSL_BASE_BITCODE` for custom templates matching the kernel
-mode. The nested editable install defaults to `PIP_NO_BUILD_ISOLATION=false`.
+executable. The nested editable install defaults to `PIP_NO_BUILD_ISOLATION=false`.
 
 ## Run the example
 

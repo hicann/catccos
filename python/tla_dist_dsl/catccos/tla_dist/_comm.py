@@ -18,6 +18,15 @@ from catlass.base_dsl.typing import Numeric
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
 
+from .compiler import _native_pipeline
+
+
+def _create_dist_op(name: str, *, loc: mlir_ir.Location | None = None, **kwargs: Any) -> mlir_ir.Operation:
+    context = loc.context if loc is not None else mlir_ir.Context.current
+    if not context.is_registered_operation(name):
+        _native_pipeline().load_dist_dialect(context)
+    return mlir_ir.Operation.create(name, loc=loc, **kwargs)
+
 
 def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
     """Normalize a PE or count operand to the integer width used by the dialect."""

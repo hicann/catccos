@@ -61,11 +61,9 @@ def unpermute_probe(
         )
 
 
-def run_probe(device, cache):
+def run_probe(device):
     import torch
     import torch_npu  # noqa: F401
-
-    from catccos import tla_dist
 
     torch.npu.set_device(int(device))
     for tokens, hidden, topk, workers in [
@@ -84,11 +82,9 @@ def run_probe(device, cache):
             *[frontend._to_tla(t) for t in (expanded.npu(), weights.npu(), output)],
             layout,
         )
-        artifact = tla_dist.compile(
+        artifact = tla.compile(
             unpermute_probe,
             *args,
-            arch_scope="aic.c310",
-            cache_dir=str(cache),
             **COMPILE_OPTIONS,
         )
         artifact(*args, block_num=workers)
@@ -110,11 +106,12 @@ def test_native_unpermute(tmp_path):
     if device is None:
         pytest.skip("set MEGAMOE_NPU_DEVICE for native Unpermute")
     subprocess.run(
-        [sys.executable, str(Path(__file__)), device, str(tmp_path)],
+        [sys.executable, str(Path(__file__)), device],
+        env={**os.environ, "CATLASS_DSL_CACHE_DIR": str(tmp_path)},
         check=True,
         timeout=300,
     )
 
 
 if __name__ == "__main__":
-    run_probe(sys.argv[1], Path(sys.argv[2]))
+    run_probe(sys.argv[1])

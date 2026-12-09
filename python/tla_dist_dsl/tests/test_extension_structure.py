@@ -51,17 +51,6 @@ def test_mixed_shmem_helpers_preserve_plain_c_abi_codegen() -> None:
     assert "-enable-mix=true" not in options
 
 
-def test_package_prefers_pinned_catlass_without_overriding_its_bridge() -> None:
-    package = _text("catccos/__init__.py")
-    assert not (ROOT / "set_env.sh").exists()
-    assert not (ROOT / "run_communication_ops.sh").exists()
-    assert "CATLASS_DSL_TYPE_BRIDGE_EXTENSION" not in package
-    assert "TLA_DSL_TYPE_BRIDGE_EXTENSION" not in package
-    assert "TLA_DIST_DSL_COMPILER_BRIDGE_EXTENSION" not in package
-    assert "_CatlassBridgeFinder" not in package
-    assert "_install_catlass_bridge_compat" not in package
-
-
 @pytest.mark.parametrize("pinned,preloaded", [(True, False), (False, False), (True, True)])
 def test_catlass_source_selection_preserves_other_imports(tmp_path, pinned, preloaded) -> None:
     source_root = tmp_path / "project/python/tla_dist_dsl"
@@ -97,20 +86,20 @@ if catlass.origin == 'pinned':
 import import_probe
 assert import_probe.origin == 'installed'
 """
-    result = subprocess.run([sys.executable, "-I", "-S", "-c", script], check=False, capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr
 
 
-def test_catlass_native_bridge_and_tla_dist_compiler_are_separate() -> None:
+def test_pipeline_plugin_uses_catlass_native_runtime() -> None:
     cmake = _text("csrc/mlir/lib/Tools/CMakeLists.txt")
-    root_cmake = _text("csrc/mlir/CMakeLists.txt")
-    tla_dist_init = _text("catccos/tla_dist/__init__.py")
-    assert not (ROOT / "catccos/tla_dist/_native.py").exists()
-    assert "Python3_add_library" not in cmake
-    assert "_tla_type_bridge_native" not in cmake
-    assert "TlaDistCompilePipeline" in cmake
-    assert '"${TLA_DIST_PYTHON_OUTPUT_DIR}/_tla_type_bridge_native*"' in root_cmake
-    assert '_native = import_module("._native", __name__)' not in tla_dist_init
+    plugin = cmake[cmake.index("Python3_add_library(_pipeline") :]
+    assert "CatlassAggregateCAPI" in plugin
+    assert "_tla_type_bridge_native" not in plugin
 
 
 def test_catlass_build_environment() -> None:
@@ -118,5 +107,5 @@ def test_catlass_build_environment() -> None:
     build = _text("build.sh")
 
     assert "CATLASS_DSL_PREBUILT_ASCENDNPU_IR" in root_cmake
-    assert 'set(ENV{CATLASS_DSL_ASCENDNPU_IR_ROOT}' in root_cmake
+    assert "set(ENV{CATLASS_DSL_ASCENDNPU_IR_ROOT}" in root_cmake
     assert "CATLASS_DSL_PREBUILT_ASCENDNPU_IR" in build

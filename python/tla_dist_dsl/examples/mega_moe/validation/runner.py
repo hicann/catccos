@@ -12,6 +12,7 @@ import argparse
 import os
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from examples.mega_moe import mega_moe as example
 from examples.mega_moe.constants import FLOAT32_MAX
@@ -20,6 +21,18 @@ from examples.mega_moe.validation import combine_reference, reference
 from examples.mega_moe.validation import frontend as upstream
 from examples.mega_moe.validation.backend import check_outputs as check_second
 from examples.mega_moe.weights import prepare_gmm1_weights
+
+
+def _compile(cache_dir, force_recompile, *kernel_args):
+    from catlass import bc_compile
+
+    with patch.dict(
+        os.environ,
+        CATLASS_DSL_CACHE_DIR=str(cache_dir),
+        CATLASS_DSL_FORCE_RECOMPILE="1" if force_recompile else "0",
+    ):
+        bc_compile.init()
+        return upstream.tla_dist.compile(example.mega_moe, *kernel_args, **example.COMPILE_OPTIONS)
 
 
 def run(args, layout):
@@ -115,15 +128,12 @@ def run(args, layout):
                 for name in example.TENSOR_NAMES
             ]
             if artifact is None:
-                artifact = upstream.tla_dist.compile(
-                    example.mega_moe,
+                artifact = _compile(
+                    Path(args.cache_dir) / f"rank_{rank}",
+                    args.force_recompile,
                     *views,
                     upstream.tla.Int32(rank),
                     layout,
-                    arch_scope="aic.c310",
-                    cache_dir=str(Path(args.cache_dir) / f"rank_{rank}"),
-                    force_recompile=args.force_recompile,
-                    **example.COMPILE_OPTIONS,
                 )
             torch.npu.synchronize()
             if grouped:
@@ -277,14 +287,7 @@ def main():
         print(example.dump_tlair(layout, workers, args.epoch))
         return 0
     if args.compile_only:
-        artifact = upstream.tla_dist.compile(
-            example.mega_moe,
-            *example._fake_args(layout, workers, args.epoch),
-            arch_scope="aic.c310",
-            cache_dir=args.cache_dir,
-            force_recompile=args.force_recompile,
-            **example.COMPILE_OPTIONS,
-        )
+        artifact = _compile(args.cache_dir, args.force_recompile, *example._fake_args(layout, workers, args.epoch))
         print(artifact.kernel_binary_path)
         return 0
     return run(args, layout)

@@ -15,8 +15,7 @@ if(CMAKE_CXX_COMPILER MATCHES "conda" AND EXISTS "/usr/bin/g++")
     "/usr/bin/g++ <FLAGS> <CMAKE_CXX_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> <LINK_LIBRARIES>")
 endif()
 
-# The CATCCOS driver runs the downstream pipeline and exports launch metadata
-# after lowering, independently of the transformation passes.
+# File-based lowering through the shared pipeline with communication passes.
 add_executable(TlaDistCompile main.cpp)
 target_include_directories(TlaDistCompile PRIVATE
   "${TLA_DIST_DSL_MLIR_SOURCE_DIR}/include"

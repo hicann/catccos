@@ -82,58 +82,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
   add_subdirectory(Vector)
 
   set(_tla_dist_bc_package_dir "${TLA_DIST_PYTHON_OUTPUT_DIR}/bc")
-  set(_tla_dist_base_dir "${CMAKE_CURRENT_BINARY_DIR}/base")
-  set(_tla_dist_base_outputs
-    "${_tla_dist_base_dir}/meta_op.aic.c310.bc"
-    "${_tla_dist_base_dir}/meta_op.aiv.c310.bc"
-    "${_tla_dist_base_dir}/meta_op.aic.icache.c310.bc"
-    "${_tla_dist_base_dir}/meta_op.aiv.icache.c310.bc")
-  file(GLOB_RECURSE _tla_dist_base_sources CONFIGURE_DEPENDS
-    "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/*.cpp"
-    "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/*.h"
-    "${TLA_DIST_CATLASS_INCLUDE_DIR}/*.hpp")
-  add_custom_command(
-    OUTPUT ${_tla_dist_base_outputs}
-    COMMAND "${Python3_EXECUTABLE}"
-            "${TLA_DIST_DSL_ROOT}/tools/build_base_bitcode.py"
-            --catlass-dsl-root "${CATLASS_TLA_DSL_ROOT}"
-            --ascend-home "${ASCEND_HOME_PATH}"
-            --compiler-bin "${BISHENG_COMPILER_PATH}"
-            --output-dir "${_tla_dist_base_dir}"
-    DEPENDS
-      "${TLA_DIST_DSL_ROOT}/tools/build_base_bitcode.py"
-      "${CATLASS_TLA_DSL_ROOT}/catlass/bc_compile.py"
-      "${TLA_DIST_BISHENG_TOOL}"
-      ${_tla_dist_base_sources}
-    VERBATIM)
-  add_custom_target(tla_dist_base_bitcode DEPENDS ${_tla_dist_base_outputs})
-
-  # HIVMC takes one template per core. Each AIV variant needs the SHMEM
-  # implementation for its launch mode (pure AIV or the AIV half of MIX).
-  function(tla_dist_link_aiv_templates kind shmem_bitcode)
-    foreach(suffix "" ".icache")
-      set(base "${_tla_dist_base_dir}/meta_op.aiv${suffix}.c310.bc")
-      set(linked "${CMAKE_CURRENT_BINARY_DIR}/meta_op.tla_dist.${kind}${suffix}.c310.bc")
-      set(packaged "${_tla_dist_bc_package_dir}/meta_op.${kind}${suffix}.c310.bc")
-      add_custom_command(
-        OUTPUT "${linked}" "${packaged}"
-        COMMAND "${TLA_DIST_LLVM_LINK_TOOL}" "${base}" "${shmem_bitcode}" -o "${linked}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${_tla_dist_bc_package_dir}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${linked}" "${packaged}"
-        DEPENDS tla_dist_base_bitcode tla_dist_shmem_vector_bitcode "${base}" "${shmem_bitcode}"
-        VERBATIM)
-      list(APPEND outputs "${linked}" "${packaged}")
-    endforeach()
-    add_custom_target(tla_dist_linked_${kind}_bitcode DEPENDS ${outputs})
-  endfunction()
-
-  tla_dist_link_aiv_templates(aiv "${TLA_DIST_AIV_BITCODE}")
-  tla_dist_link_aiv_templates(mix_aiv "${TLA_DIST_MIX_AIV_BITCODE}")
-
-  set(_tla_dist_copy_inputs
-    "${_tla_dist_base_dir}/meta_op.aic.c310.bc"
-    "${_tla_dist_base_dir}/meta_op.aic.icache.c310.bc"
-    "${TLA_DIST_AIV_BITCODE}" "${TLA_DIST_MIX_AIV_BITCODE}")
+  set(_tla_dist_copy_inputs "${TLA_DIST_AIV_BITCODE}" "${TLA_DIST_MIX_AIV_BITCODE}")
   foreach(input IN LISTS _tla_dist_copy_inputs)
     get_filename_component(name "${input}" NAME)
     list(APPEND _tla_dist_copy_outputs "${_tla_dist_bc_package_dir}/${name}")
@@ -142,8 +91,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
     OUTPUT ${_tla_dist_copy_outputs}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_tla_dist_bc_package_dir}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_tla_dist_copy_inputs} "${_tla_dist_bc_package_dir}"
-    DEPENDS tla_dist_base_bitcode tla_dist_shmem_vector_bitcode ${_tla_dist_copy_inputs}
+    DEPENDS tla_dist_shmem_vector_bitcode ${_tla_dist_copy_inputs}
     VERBATIM)
   add_custom_target(tla_dist_shmem_bitcode DEPENDS ${_tla_dist_copy_outputs})
-  add_dependencies(tla_dist_shmem_bitcode tla_dist_linked_aiv_bitcode tla_dist_linked_mix_aiv_bitcode)
 endif()

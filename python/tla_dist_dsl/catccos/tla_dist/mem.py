@@ -18,7 +18,7 @@ from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla import Pointer
 
-from ._comm import _as_integer_value
+from ._comm import _as_integer_value, _create_dist_op
 
 __all__ = ["shmem_ptr"]
 
@@ -42,5 +42,5 @@ def shmem_ptr(ptr: Pointer, pe: IndexLike, *, loc: mlir_ir.Location | None = Non
     if source.memspace != _core.AddressSpace.gm:
         raise TlaLoweringError(f"{name} requires a symmetric GM pointer")
     pe_value = _as_integer_value(pe, 32, loc=loc)
-    op = mlir_ir.Operation.create(name, operands=[source.value, pe_value], results=[source.value.type], loc=loc)
+    op = _create_dist_op(name, operands=[source.value, pe_value], results=[source.value.type], loc=loc)
     return _core._Pointer(op.results[0])

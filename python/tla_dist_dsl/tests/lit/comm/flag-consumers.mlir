@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// RUN: %tla_dist_compile %s -o - | %filecheck %s --implicit-check-not=tla_dist. --implicit-check-not=tla.flag --implicit-check-not='hivm.hir.{{set|wait}}_flag'
+// RUN: %tla_dist_compile %s -o - | %filecheck %s --implicit-check-not=tla_dist. --implicit-check-not=tla.flag --implicit-check-not=tla.reserved_pipe_events --implicit-check-not='hivm.hir.{{set|wait}}_flag'
 // RUN: %tla_dist_compile %s --mlir-print-ir-before=tla-lower-flag-barrier-to-hivm -o /dev/null 2>&1 | %filecheck %s --check-prefix=RESERVE
 
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
@@ -18,6 +18,8 @@ module {
     %forward = tla.flag "forward_auto" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>} -> !tla.flag
     %reverse = tla.flag "reverse_auto" {src_pipe = #tla.pipe<mte3>, dst_pipe = #tla.pipe<mte2>} -> !tla.flag
     "tla.vector"() ({
+      // The dead declaration releases ID 2 while module reservations survive DCE.
+      %unused = tla.flag "unused_two" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>, id = 2 : i64} -> !tla.flag
       // Reservations also apply to automatic flags used before communication.
       tla.set_flag %forward : !tla.flag
       tla.wait_flag %forward : !tla.flag
@@ -45,5 +47,4 @@ module {
 // CHECK: call @shmem_remote_get_gm_row_major_to_gm_row_major_float({{.*}}, %[[ID1]])
 // CHECK-NOT: hivm.hir.{{set|wait}}_flag
 
-// RESERVE-COUNT-3: tla.flag "__tla_dist_comm_flag_
-// RESERVE-NOT: tla.flag "__tla_dist_comm_flag_
+// RESERVE: tla.reserved_pipe_events = {{\[}}[#tla.pipe<mte2>, #tla.pipe<mte3>, 3 : i32], [#tla.pipe<mte2>, #tla.pipe<mte3>, 0 : i32], [#tla.pipe<mte2>, #tla.pipe<mte3>, 1 : i32]]

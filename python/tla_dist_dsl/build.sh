@@ -46,9 +46,7 @@ if [[ ! -f "${shmem_root}/include/shmem.h" ]]; then
   exit 1
 fi
 
-# Scheme 2 keeps the two native compiler images in separate processes. Build
-# Catlass's own Python type bridge first; CATCCOS builds the TlaDistCompile
-# executable and communication device bitcode below.
+# Build the CATLASS bridge, the communication extension, CLI and device templates.
 if [[ -z "${CATLASS_DSL_PREBUILT_ASCENDNPU_IR:-}" &&
       -n "${TLA_DSL_PREBUILT_ASCENDNPU_IR:-}" ]]; then
   export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="${TLA_DSL_PREBUILT_ASCENDNPU_IR}"
@@ -98,6 +96,6 @@ cmake "${cmake_args[@]}"
 cmake --build "${build_dir}" --target tla_dist-compiler
 
 echo "CATCCOS TLA_DIST build complete: ${build_dir}"
-echo "Built Catlass _tla_type_bridge_native.so, TlaDistCompile and TLA_DIST device bitcode."
+echo "Built the CATLASS bridge, CATCCOS _pipeline extension, TlaDistCompile and TLA_DIST device bitcode."
 echo "Install the CATCCOS Python package:"
 echo "  python -m pip install -e ${tla_dist_root}"

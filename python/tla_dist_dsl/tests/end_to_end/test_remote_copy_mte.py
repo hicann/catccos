@@ -17,12 +17,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import product
-from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Bootstrap pinned Catlass before importing it.
 from catccos import tla_dist  # isort: skip
-from catlass import tla
+from catlass import bc_compile, tla
 
 # (rows, columns, source row stride, destination row stride, dynamic ABI)
 GEOMETRIES = {
@@ -45,6 +45,7 @@ class CopyCase:
     repeats: int = 2
     bf16: bool = False
     compact: bool = False
+    prefetch_core: str = ""
 
 
 @tla.kernel
@@ -88,13 +89,17 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
         ub_workspace=scratch if case.route == "gm_to_gm" else None,
         event_id=0 if case.route == "gm_to_gm" else None,
         compact=case.compact,
-        atomic_mode=tla_dist.params.AtomicMode.ADD if case.atomic else tla_dist.params.AtomicMode.NONE,
+        atomic_mode=tla.params.AtomicMode.ADD if case.atomic else tla.params.AtomicMode.NONE,
     )
     # Select the same mixed-kernel hardware barrier path as the fused example.
     with tla.cube():
+        if tla.const_expr(case.prefetch_core == "aic"):
+            tla.arch.icache_prefetch(2)
         tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
-        tla_dist.barrier_all()
+        if tla.const_expr(case.prefetch_core == "aiv"):
+            tla.arch.icache_prefetch(2)
+        tla_dist.sync_all("mte")
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             for _ in tla.range(case.repeats):
                 if tla.const_expr(case.route == "gm_to_gm"):
@@ -137,7 +142,7 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
         # Idle AIVs also participate; completion waits precede rank visibility.
-        tla_dist.barrier_all()
+        tla_dist.sync_all("mte")
 
 
 @tla.kernel
@@ -173,17 +178,17 @@ def barrier_visibility(
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Read back the next rank's destination only after all writers finish.
-            tla_dist.barrier_all()
+            tla_dist.sync_all("mte")
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                 tla_dist.get_nbi(observed_tile, dst, pe, copy_params)
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Readers must finish before the next iteration overwrites dst.
-            tla_dist.barrier_all()
+            tla_dist.sync_all("mte")
 
 
-def _tensor(runtime, tensor, dynamic):
-    result = runtime.dsl.from_dlpack(tensor, layout_tag=runtime.dsl.arch.RowMajor)
+def _tensor(tensor, dynamic):
+    result = tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
 
 
@@ -228,9 +233,9 @@ def _run_copy(runtime, allocate, geometry, case):
         destination.fill_(SENTINEL)
         destination[:, :columns].fill_(INITIAL)
         args = (
-            _tensor(runtime, destination, dynamic),
-            _tensor(runtime, source, dynamic),
-            runtime.dsl.Int32((runtime.rank + 1) % runtime.world_size),
+            _tensor(destination, dynamic),
+            _tensor(source, dynamic),
+            tla.Int32((runtime.rank + 1) % runtime.world_size),
             case,
         )
     except Exception as exc:
@@ -266,12 +271,12 @@ def _run_remote_store(runtime, allocate):
     shape = (runtime.world_size, 16)
     target = allocate(shape, runtime.torch.int32)
     target.fill_(-1)
-    view = _tensor(runtime, target, dynamic=True)
-    args = view, runtime.dsl.Int32(rank), runtime.dsl.Int32(pe)
-    artifact = runtime.compile(remote_store_word, *args, runtime.dsl.Int32(rank + 1))
+    view = _tensor(target, dynamic=True)
+    args = view, tla.Int32(rank), tla.Int32(pe)
+    artifact = runtime.compile(remote_store_word, *args, tla.Int32(rank + 1))
     expected = runtime.torch.full(shape, -1, dtype=runtime.torch.int32)
     for round_start in (10, 20, 30):
-        runtime.launch(artifact, *args, runtime.dsl.Int32(round_start + rank))
+        runtime.launch(artifact, *args, tla.Int32(round_start + rank))
         expected[previous, 0] = round_start + previous
         expected[rank, 1] = -(round_start + rank)
         expected[previous, 2] = round_start + previous
@@ -289,10 +294,10 @@ def _run_barrier(runtime, allocate):
         destination.fill_(SENTINEL)
         observed = runtime.torch.full_like(source, SENTINEL)
         args = (
-            _tensor(runtime, destination, True),
-            _tensor(runtime, source, True),
-            _tensor(runtime, observed, True),
-            runtime.dsl.Int32((runtime.rank + 1) % runtime.world_size),
+            _tensor(destination, True),
+            _tensor(source, True),
+            _tensor(observed, True),
+            tla.Int32((runtime.rank + 1) % runtime.world_size),
             CopyCase(rows, columns, repeats=repeats),
         )
     except Exception as exc:
@@ -304,14 +309,12 @@ def _run_barrier(runtime, allocate):
 
 
 class Runtime:
-    def __init__(self, torch, cache_dir):
+    def __init__(self, torch):
         self.torch = torch
         self.dist = torch.distributed
-        self.dsl = tla_dist
         self.shmem = None
         self.rank = self.dist.get_rank()
         self.world_size = self.dist.get_world_size()
-        self.cache_dir = Path(cache_dir)
 
     def check_errors(self, error):
         errors = [None] * self.world_size
@@ -323,7 +326,7 @@ class Runtime:
     def compile(self, kernel, *args):
         artifact, error = None, None
         try:
-            artifact = self.dsl.compile(kernel, *args, arch_scope="aic.c310", cache_dir=self.cache_dir)
+            artifact = tla_dist.compile(kernel, *args)
         except Exception as exc:
             error = f"compilation failed: {type(exc).__name__}: {exc}"
         self.check_errors(error)
@@ -376,20 +379,20 @@ class Runtime:
 def initialized_runtime():
     import torch
 
-    from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-
     torch.distributed.init_process_group(backend="gloo", timeout=timedelta(seconds=180))
     try:
-        with TemporaryDirectory(prefix="mte-e2e-") as cache_dir:
-            runtime = Runtime(torch, cache_dir)
+        with (
+            TemporaryDirectory(prefix="mte-e2e-") as cache_dir,
+            patch.dict(os.environ, CATLASS_DSL_CACHE_DIR=cache_dir),
+        ):
+            bc_compile.init()
+            runtime = Runtime(torch)
             shmem = None
             error = None
             try:
                 try:
                     import torch_npu  # noqa: F401 - register the NPU backend
 
-                    if resolve_tla_dist_compile() is None:
-                        raise RuntimeError("TlaDistCompile is unavailable; build python/tla_dist_dsl first")
                     local_rank = int(os.environ["LOCAL_RANK"])
                     torch.npu.set_device(local_rank)
                     device_name = torch.npu.get_device_name(local_rank)
@@ -454,18 +457,45 @@ def iter_cases():
             geometry,
             CopyCase(*geometry[:2], mode=mode, atomic=True, reset_atomic=True),
         )
-    for layout, geometry in (("odd-tail-static", (5, 13, 24, 32, False)), ("odd-tail-dynamic", (3, 17, 24, 40, True))):
-        for route, mode in (("gm_to_gm", "get"), ("gm_to_gm", "put"), ("gm_to_ub", "get"), ("ub_to_gm", "put")):
-            yield RunCase(f"bf16/{route}/{mode}/{layout}", geometry, CopyCase(*geometry[:2], route, mode, bf16=True))
+    for layout, geometry in (
+        ("odd-tail-static", (5, 13, 24, 32, False)),
+        ("odd-tail-dynamic", (3, 17, 24, 40, True)),
+    ):
+        for route, mode in (
+            ("gm_to_gm", "get"),
+            ("gm_to_gm", "put"),
+            ("gm_to_ub", "get"),
+            ("ub_to_gm", "put"),
+        ):
+            yield RunCase(
+                f"bf16/{route}/{mode}/{layout}",
+                geometry,
+                CopyCase(*geometry[:2], route, mode, bf16=True),
+            )
     geometry = (5, 13, 13, 24, True)
-    yield RunCase("bf16/compact-put", geometry, CopyCase(*geometry[:2], "ub_to_gm", "put", bf16=True, compact=True))
+    yield RunCase(
+        "bf16/compact-put",
+        geometry,
+        CopyCase(*geometry[:2], "ub_to_gm", "put", bf16=True, compact=True),
+    )
+    geometry = GEOMETRIES["tail-padded-dynamic"]
+    for core in ("aic", "aiv"):
+        yield RunCase(
+            f"mix-icache/{core}",
+            geometry,
+            CopyCase(*geometry[:2], "gm_to_ub", "get", prefetch_core=core),
+        )
     yield RunCase("remote-store-bypass")
     yield RunCase("barrier-visibility")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="list cases without initializing SHMEM or an NPU")
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="list cases without initializing SHMEM or an NPU",
+    )
     parser.add_argument("--case", default="", help="run cases whose names contain this substring")
     args = parser.parse_args()
     cases = [case for case in iter_cases() if args.case in case.name]
@@ -494,7 +524,10 @@ def main():
                         _run_copy(runtime, allocate, test.geometry, test.case)
             except Exception as exc:
                 if runtime.rank == 0:
-                    print(f"FAIL {test.name}: {exc}\n{passed} passed, 1 failed", flush=True)
+                    print(
+                        f"FAIL {test.name}: {exc}\n{passed} passed, 1 failed",
+                        flush=True,
+                    )
                 raise
             passed += 1
             if runtime.rank == 0:

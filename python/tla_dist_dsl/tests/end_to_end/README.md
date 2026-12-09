@@ -39,7 +39,7 @@ Coverage:
   static descriptors and dynamic shape/stride arguments.
 - Repeated copies with explicit completion waits before UB reuse, and ordinary
   stores following atomic ADD to verify that atomic state is reset.
-- Device `barrier_all()` visibility: a ring PUT is read back with GET inside
+- Device `sync_all("mte")` visibility: a ring PUT is read back with GET inside
   the same kernel over three rounds, with two participating AIVs per rank.
 - Source preservation and destination padding guards.
 - Remote Int32 stores to the local PE and a directly mapped PE.

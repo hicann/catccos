@@ -18,8 +18,8 @@ import pytest
 
 pytest.importorskip("catlass._mlir.ir")
 from catccos import tla_dist
-from catccos.tla_dist.compiler import _execution
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
+from catlass import execution as _execution
 from catlass import tla
 from catlass.execution_lowering import TlaLoweringError
 from end_to_end.test_shmem_ptr import load_from_pe
@@ -33,8 +33,8 @@ def _args(mixed):
 def test_shmem_ptr_frontend_preserves_pointee():
     assert "shmem_ptr" in tla_dist.__all__
     ir = load_from_pe.dump_mlir(type_args=_args(False))
-    op = next(line for line in ir.splitlines() if '"tla_dist.shmem_ptr"' in line)
-    assert "(!tla.ptr<f32, gm, 4>, i32) -> !tla.ptr<f32, gm, 4>" in op
+    op = next(line for line in ir.splitlines() if "tla_dist.shmem_ptr" in line)
+    assert ": !tla.ptr<f32, gm, 4> -> !tla.ptr<f32, gm, 4>" in op
     assert "tla.ptrtoint" not in ir
     assert "tla.inttoptr" not in ir
 
@@ -55,9 +55,9 @@ def test_shmem_ptr_copies_declared_alignment(tmp_path, source_dtype, alignment, 
 
     src = tla.make_fake_tensor(source_dtype, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
     ir = kernel.dump_mlir(type_args=(src, tla.Int32(1)))
-    op = next(line for line in ir.splitlines() if '"tla_dist.shmem_ptr"' in line)
+    op = next(line for line in ir.splitlines() if "tla_dist.shmem_ptr" in line)
     ptr_type = f"!tla.ptr<i32, gm, {alignment}>"
-    assert op.endswith(f"({ptr_type}, i32) -> {ptr_type}")
+    assert op.endswith(f": {ptr_type} -> {ptr_type}")
 
     compiler = resolve_tla_dist_compile()
     if compiler is None:
@@ -124,13 +124,8 @@ def test_shmem_ptr_lowers_to_aiv_call(tmp_path):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_shmem_ptr_links_device_bitcode(tmp_path, mixed):
-    if resolve_tla_dist_compile() is None or _execution._find_hivmc_a5() is None:
-        pytest.skip("build the DSL compiler and configure CANN to check device linkage")
-    artifact = tla_dist.compile(
-        load_from_pe,
-        type_args=_args(mixed),
-        arch_scope="aic.c310" if mixed else "aiv.c310",
-        cache_dir=tmp_path,
-    )
+def test_shmem_ptr_links_device_bitcode(kernel_cache, mixed):
+    if _execution._find_hivmc_a5() is None:
+        pytest.skip("configure CANN to check device linkage")
+    artifact = tla_dist.compile(load_from_pe, *_args(mixed))
     assert artifact.kernel_binary_path.is_file()

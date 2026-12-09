@@ -17,7 +17,7 @@ from catlass.base_dsl.op import dsl_user_op
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 
-from ._comm import _as_integer_value
+from ._comm import _as_integer_value, _create_dist_op
 
 __all__ = ["barrier", "barrier_all", "sync", "sync_all"]
 
@@ -39,7 +39,7 @@ def _collective(name, transport, team, loc):
         name += "_all"
     operands = [] if team is None else [_as_integer_value(team, 32, loc=loc)]
     attrs = {} if transport == "auto" else {"transport": mlir_ir.StringAttr.get(transport)}
-    mlir_ir.Operation.create(name, operands=operands, attributes=attrs, loc=loc)
+    _create_dist_op(name, operands=operands, attributes=attrs, loc=loc)
 
 
 @dsl_user_op

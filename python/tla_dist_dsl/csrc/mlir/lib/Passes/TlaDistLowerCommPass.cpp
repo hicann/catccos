@@ -12,6 +12,7 @@
 #include "Passes/TlaDistPasses.h"
 #include "host_device/shmem_common_types.h"
 
+#include "Passes/PipelineExtension.h"
 #include "Passes/TlaTensorDescriptor.h"
 #include "Passes/TlaTensorToMemref.h"
 
@@ -30,11 +31,9 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/SetVector.h"
 
-#include <set>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <optional>
 
@@ -68,29 +67,11 @@ func::FuncOp getOrCreateAivRuntimeCall(
     return function;
 }
 
-SmallVector<Value, 12> buildDescriptorPayload(OpBuilder& builder, Location loc, const ::tla::TensorDescriptor& desc)
-{
-    return {
-        ::tla::castValueToI64(builder, loc, desc.shape[0]),
-        ::tla::castValueToI64(builder, loc, desc.shape[1]),
-        ::tla::castValueToI64(builder, loc, desc.shape[2]),
-        ::tla::castValueToI64(builder, loc, desc.shape[3]),
-        ::tla::castValueToI64(builder, loc, desc.stride[0]),
-        ::tla::castValueToI64(builder, loc, desc.stride[1]),
-        ::tla::castValueToI64(builder, loc, desc.stride[2]),
-        ::tla::castValueToI64(builder, loc, desc.stride[3]),
-        ::tla::castValueToI64(builder, loc, desc.coord[0]),
-        ::tla::castValueToI64(builder, loc, desc.coord[1]),
-        ::tla::castValueToI64(builder, loc, desc.originShape[0]),
-        ::tla::castValueToI64(builder, loc, desc.originShape[1]),
-    };
-}
-
 // Dynamic GM kernel arguments use a four-slot memref ABI, whereas linear
 // pointer-backed GM views and the copy/SHMEM C-interface templates use rank 2.
 // Build a private descriptor for a copy operand. Other users retain the
 // original tensor descriptor and its base representation.
-FailureOr<Value> normalizeLinearGmCopyOperand(Value tensor, PatternRewriter& rewriter)
+FailureOr<Value> normalizeLinearGmCopyOperand(Value tensor, OpBuilder& builder)
 {
     auto operation = tensor.getDefiningOp<::tla::TensorDescOp>();
     if (!operation)
@@ -108,44 +89,37 @@ FailureOr<Value> normalizeLinearGmCopyOperand(Value tensor, PatternRewriter& rew
     if (failed(info) || info->addressSpace != "gm" || info->rank != 2 || !::tla::isLinearLayout(info->layoutTag))
         return failure();
 
-    auto metadata = rewriter.create<memref::ExtractStridedMetadataOp>(operation.getLoc(), base);
+    auto metadata = builder.create<mlir::memref::ExtractStridedMetadataOp>(operation.getLoc(), base);
     auto layout = StridedLayoutAttr::get(
-        rewriter.getContext(), ShapedType::kDynamic, ArrayRef<int64_t>{ShapedType::kDynamic, ShapedType::kDynamic});
+        builder.getContext(), ShapedType::kDynamic, ArrayRef<int64_t>{ShapedType::kDynamic, ShapedType::kDynamic});
     auto runtimeType = MemRefType::get(
         {ShapedType::kDynamic, ShapedType::kDynamic}, baseType.getElementType(), layout, baseType.getMemorySpace());
     // Preserve the storage offset and root layout. Tile coordinates remain in
     // tensor_desc and must not be applied here (the runtime applies them once).
-    Value normalized = rewriter
-                           .create<memref::ReinterpretCastOp>(
+    Value normalized = builder
+                           .create<mlir::memref::ReinterpretCastOp>(
                                operation.getLoc(), runtimeType, base, metadata.getOffset(),
                                ValueRange{metadata.getSizes()[0], metadata.getSizes()[1]},
                                ValueRange{metadata.getStrides()[0], metadata.getStrides()[1]})
                            .getResult();
-    Operation* copyDescriptor = rewriter.clone(*operation.getOperation());
-    rewriter.modifyOpInPlace(copyDescriptor, [&] { copyDescriptor->setOperand(0, normalized); });
+    Operation* copyDescriptor = builder.clone(*operation.getOperation());
+    copyDescriptor->setOperand(0, normalized);
     return copyDescriptor->getResult(0);
 }
 
-template <typename CopyOp>
-class NormalizeLinearGmCopyPattern final : public OpRewritePattern<CopyOp> {
-public:
-    using OpRewritePattern<CopyOp>::OpRewritePattern;
+// Mark the original kernel before SHMEM pointer lowering and MIX splitting.
+constexpr llvm::StringLiteral kCommKernelAttr = "tla_dist.contains_communication";
 
-    LogicalResult matchAndRewrite(CopyOp operation, PatternRewriter& rewriter) const override
-    {
-        bool changed = false;
-        // Local and remote copies both store dst/src in operands 0/1. Leave
-        // copy parameters and remote PE operands untouched.
-        for (unsigned index = 0; index < 2; ++index) {
-            auto tensor = normalizeLinearGmCopyOperand(operation->getOperand(index), rewriter);
-            if (failed(tensor))
-                continue;
-            rewriter.modifyOpInPlace(operation, [&] { operation->setOperand(index, *tensor); });
-            changed = true;
-        }
-        return success(changed);
-    }
-};
+bool containsCommunication(func::FuncOp function)
+{
+    return function
+        .walk([](Operation* op) {
+            return op->getName().getDialectNamespace() == TlaDistDialect::getDialectNamespace() ?
+                       WalkResult::interrupt() :
+                       WalkResult::advance();
+        })
+        .wasInterrupted();
+}
 
 // SHMEM uses the scratch as raw storage. Pass a byte memref whose start is
 // the actual tile address, including the offset from its backing allocation.
@@ -351,12 +325,10 @@ public:
                 return operation->emitOpError("failed to materialize the UB scratch runtime memref"), failure();
             operands.push_back(*ubMemref);
         }
-        SmallVector<Value, 24> payload = buildDescriptorPayload(rewriter, operation->getLoc(), srcDesc);
-        auto dstPayload = buildDescriptorPayload(rewriter, operation->getLoc(), dstDesc);
-        payload.append(dstPayload.begin(), dstPayload.end());
+        auto payload = ::tla::buildCopyPayloadForRoute(rewriter, operation->getLoc(), srcDesc, dstDesc);
         operands.append(payload.begin(), payload.end());
         if (transport == "mte" && ubDesc) {
-            auto ubPayload = buildDescriptorPayload(rewriter, operation->getLoc(), *ubDesc);
+            auto ubPayload = ::tla::buildCopyPayloadForDescriptor(rewriter, operation->getLoc(), *ubDesc);
             operands.append(ubPayload.begin(), ubPayload.end());
         }
         operands.push_back(pe);
@@ -451,6 +423,11 @@ public:
 
     void runOnOperation() override
     {
+        ModuleOp module = getOperation();
+        for (auto function : module.getOps<func::FuncOp>()) {
+            if (containsCommunication(function))
+                function->setAttr(kCommKernelAttr, UnitAttr::get(&getContext()));
+        }
         ConversionTarget target(getContext());
         target.addIllegalOp<ShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
         target.addLegalOp<::tla::PtrToIntOp, ::tla::IntToPtrOp, func::CallOp>();
@@ -459,7 +436,7 @@ public:
         patterns.add<
             LowerSignalOrWaitPattern<SignalOp>, LowerSignalOrWaitPattern<SignalWaitOp>,
             LowerSignalOrWaitPattern<WaitOp>, LowerSignalOrWaitPattern<WaitUntilOp>>(&getContext());
-        if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
+        if (failed(applyPartialConversion(module, target, std::move(patterns))))
             signalPassFailure();
     }
 };
@@ -573,12 +550,19 @@ public:
 
     void runOnOperation() override
     {
-        llvm::StringSet<> names;
-        getOperation().walk([&](::tla::FlagOp flag) { names.insert(flag.getName()); });
-        // Match CATLASS's module-wide allocation scope, deduplicating by pipe pair and id.
-        std::set<std::tuple<::Pipe, ::Pipe, int64_t>> reserved;
-        unsigned nextName = 0;
-        getOperation().walk([&](Operation* op) {
+        ModuleOp module = getOperation();
+        Builder builder(&getContext());
+        llvm::SetVector<Attribute> reservations;
+        if (Attribute attr = module->getAttr(::tla::reservedPipeEventsAttr)) {
+            auto entries = dyn_cast<ArrayAttr>(attr);
+            if (!entries) {
+                module.emitOpError() << ::tla::reservedPipeEventsAttr << " must be an array";
+                signalPassFailure();
+                return;
+            }
+            reservations.insert(entries.begin(), entries.end());
+        }
+        module.walk([&](Operation* op) {
             bool copy = isa<GetNbiOp, PutNbiOp>(op);
             if (!copy && !isa<QuietOp>(op))
                 return;
@@ -587,16 +571,8 @@ public:
                 return;
             StringRef transport = op->getAttrOfType<StringAttr>("transport").getValue();
             auto reserve = [&](::Pipe src, ::Pipe dst) {
-                if (!reserved.emplace(src, dst, eventId.getInt()).second)
-                    return;
-                std::string name;
-                do {
-                    name = "__tla_dist_comm_flag_" + std::to_string(nextName++);
-                } while (!names.insert(name).second);
-                OpBuilder builder(op);
-                builder.create<::tla::FlagOp>(
-                    op->getLoc(), ::tla::FlagType::get(&getContext()), name, ::tla::PipeAttr::get(&getContext(), src),
-                    ::tla::PipeAttr::get(&getContext(), dst), eventId.getInt());
+                reservations.insert(builder.getArrayAttr(
+                    {::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), eventId}));
             };
             if (copy && transport == "mte") {
                 reserve(::Pipe::mte2, ::Pipe::mte3);
@@ -610,9 +586,9 @@ public:
                 reserve(::Pipe::scalar, ::Pipe::mte3);
                 reserve(::Pipe::mte3, ::Pipe::scalar);
             }
-            // CATLASS reserves explicit ids before allocating automatic flags,
-            // then erases this unused declaration without emitting set/wait.
         });
+        if (!reservations.empty())
+            module->setAttr(::tla::reservedPipeEventsAttr, builder.getArrayAttr(reservations.getArrayRef()));
     }
 };
 
@@ -637,15 +613,24 @@ public:
     void runOnOperation() override
     {
         ModuleOp module = getOperation();
-        RewritePatternSet basePatterns(&getContext());
-        basePatterns.add<
-            NormalizeLinearGmCopyPattern<::tla::CopyOp>, NormalizeLinearGmCopyPattern<GetNbiOp>,
-            NormalizeLinearGmCopyPattern<PutNbiOp>>(&getContext());
-        if (failed(applyPatternsGreedily(module, std::move(basePatterns)))) {
-            signalPassFailure();
-            return;
+        bool hasCommunication = false;
+        for (auto function : module.getOps<func::FuncOp>()) {
+            if (!function->removeAttr(kCommKernelAttr) && !containsCommunication(function))
+                continue;
+            hasCommunication = true;
+            function.walk([](Operation* copy) {
+                if (!isa<::tla::CopyOp, GetNbiOp, PutNbiOp>(copy))
+                    return;
+                OpBuilder builder(copy);
+                for (unsigned index = 0; index < 2; ++index) {
+                    auto operand = normalizeLinearGmCopyOperand(copy->getOperand(index), builder);
+                    if (succeeded(operand))
+                        copy->setOperand(index, *operand);
+                }
+            });
         }
-
+        if (!hasCommunication)
+            return;
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
         patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);

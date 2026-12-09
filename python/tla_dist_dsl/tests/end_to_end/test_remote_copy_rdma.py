@@ -16,12 +16,12 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Bootstrap pinned Catlass before importing it.
 from catccos import tla_dist  # isort: skip
-from catlass import tla
+from catlass import bc_compile, tla
 
 # (rows, columns, source row stride, destination row stride, dynamic ABI)
 GEOMETRIES = {
@@ -88,11 +88,11 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
         with tla.cube():
             tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, pe, params, case.mode)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.kernel
@@ -106,10 +106,10 @@ def multi_qp(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Constexp
         shape = tla.make_shape(case.rows, case.columns)
         source = tla.tile_view(src, shape, tla.make_coord(qp, 0))
         target = tla.tile_view(dst, shape, tla.make_coord(qp, 0))
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         submit_remote(target, source, pe, params, case.mode)
         tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.kernel
@@ -120,11 +120,11 @@ def remote_copy_ub_offset(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case:
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, pe, params, case.mode)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.jit
@@ -163,7 +163,7 @@ def quiet_observe(
     load = tla.flag("observe_load", tla.pipes.MTE2, tla.pipes.MTE3, id=1)
     store = tla.flag("observe_store", tla.pipes.MTE3, tla.pipes.MTE2, id=1)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         for iteration in tla.range(case.rounds):
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                 submit_batch(dst, src, pe, params, iteration, case)
@@ -171,11 +171,11 @@ def quiet_observe(
                 if tla.const_expr(case.mode == "get"):
                     observe_batch(dst, observed, local, load, store, iteration, case)
             # PUT receivers read only after every sender has completed its quiet.
-            tla_dist.barrier_all()
+            tla_dist.sync_all()
             if tla.const_expr(case.mode == "put"):  # noqa: SIM102 - compile-time branch before device predicate
                 if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                     observe_batch(dst, observed, local, load, store, iteration, case)
-            tla_dist.barrier_all()
+            tla_dist.sync_all()
 
 
 @tla.kernel
@@ -190,13 +190,13 @@ def get_then_put(
     target = tla.tile_view(dst, shape, coord)
     tmp = tla.tile_view(temporary, shape, coord)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             tla_dist.get_nbi(tmp, source, pe, params)
             tla_dist.quiet(pe, params)
             tla_dist.put_nbi(target, tmp, pe, params)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.kernel
@@ -211,12 +211,12 @@ def mixed_get_put(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Con
     put_src = tla.tile_view(src, shape, put_coord)
     put_dst = tla.tile_view(dst, shape, put_coord)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             tla_dist.get_nbi(get_dst, get_src, pe, params)
             tla_dist.put_nbi(put_dst, put_src, pe, params)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.kernel
@@ -232,11 +232,11 @@ def empty_copy(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, empty_rows: tla.
     source = tla.make_tensor(src.ptr, layout)
     target = tla.make_tensor(dst.ptr, layout)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, pe, params, case.mode)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
 @tla.kernel
@@ -247,17 +247,17 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Co
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             tla_dist.quiet(pe, params)
             submit_remote(target, source, pe, params, case.mode)
             tla_dist.quiet(pe, params)
             tla_dist.quiet(pe, params)
-        tla_dist.barrier_all()
+        tla_dist.sync_all()
 
 
-def _tensor(runtime, tensor, dynamic):
-    result = runtime.dsl.from_dlpack(tensor, layout_tag=runtime.dsl.arch.RowMajor)
+def _tensor(tensor, dynamic):
+    result = tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
 
 
@@ -283,22 +283,22 @@ def _run(runtime, allocate, test):
         source, destination = source_root[prefix:], destination_root[prefix:]
         values = _source(runtime, runtime.rank, total_rows, columns)
         source[:, :columns].copy_(values)
-        args = [_tensor(runtime, destination, test.dynamic), _tensor(runtime, source, test.dynamic)]
+        args = [_tensor(destination, test.dynamic), _tensor(source, test.dynamic)]
         if test.kernel is quiet_observe:
             observed = runtime.torch.full_like(destination, SENTINEL)
-            args.append(_tensor(runtime, observed, test.dynamic))
+            args.append(_tensor(observed, test.dynamic))
         elif test.kernel is get_then_put:
             temporary = allocate((total_rows, test.dst_stride))
             temporary.fill_(SENTINEL)
-            args.append(_tensor(runtime, temporary, test.dynamic))
-        args.append(runtime.dsl.Int32(pe))
+            args.append(_tensor(temporary, test.dynamic))
+        args.append(tla.Int32(pe))
         if test.kernel is empty_copy:
-            args.append(runtime.dsl.Int32(0))
+            args.append(tla.Int32(0))
         args.append(case)
     except Exception as exc:
         error = f"input preparation failed: {type(exc).__name__}: {exc}"
     runtime.check_errors(error)
-    artifact = runtime.compile(test.kernel, *args, arch_scope="aic.c310" if case.mixed_kernel else "aiv.c310")
+    artifact = runtime.compile(test.kernel, *args)
     runtime.launch(artifact, *args[:-1])
 
     expected = runtime.torch.full((total_rows, test.dst_stride), SENTINEL)
@@ -326,14 +326,12 @@ def _run(runtime, allocate, test):
 
 
 class Runtime:
-    def __init__(self, torch, cache_dir):
+    def __init__(self, torch):
         self.torch = torch
         self.dist = torch.distributed
-        self.dsl = tla_dist
         self.shmem = None
         self.rank = self.dist.get_rank()
         self.world_size = self.dist.get_world_size()
-        self.cache_dir = Path(cache_dir)
 
     def check_errors(self, error):
         errors = [None] * self.world_size
@@ -342,10 +340,10 @@ class Runtime:
         if failures:
             raise RuntimeError("\n".join(failures))
 
-    def compile(self, kernel, *args, arch_scope="aic.c310"):
+    def compile(self, kernel, *args):
         artifact, error = None, None
         try:
-            artifact = self.dsl.compile(kernel, *args, arch_scope=arch_scope, cache_dir=self.cache_dir)
+            artifact = tla_dist.compile(kernel, *args)
         except Exception as exc:
             error = f"compilation failed: {type(exc).__name__}: {exc}"
         self.check_errors(error)
@@ -398,20 +396,20 @@ class Runtime:
 def initialized_runtime():
     import torch
 
-    from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-
     torch.distributed.init_process_group(backend="gloo", timeout=timedelta(seconds=180))
     try:
-        with TemporaryDirectory(prefix="rdma-e2e-") as cache_dir:
-            runtime = Runtime(torch, cache_dir)
+        with (
+            TemporaryDirectory(prefix="rdma-e2e-") as cache_dir,
+            patch.dict(os.environ, CATLASS_DSL_CACHE_DIR=cache_dir),
+        ):
+            bc_compile.init()
+            runtime = Runtime(torch)
             shmem = None
             error = None
             try:
                 try:
                     import torch_npu  # noqa: F401 - register the NPU backend
 
-                    if resolve_tla_dist_compile() is None:
-                        raise RuntimeError("TlaDistCompile is unavailable; build python/tla_dist_dsl first")
                     local_rank = int(os.environ["LOCAL_RANK"])
                     torch.npu.set_device(local_rank)
                     device_name = torch.npu.get_device_name(local_rank)

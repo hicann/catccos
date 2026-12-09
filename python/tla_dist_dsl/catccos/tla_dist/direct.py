@@ -21,7 +21,7 @@ from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
 
-from ._comm import _as_integer_value, _build_scratch_operands, _event_id_attr
+from ._comm import _as_integer_value, _build_scratch_operands, _create_dist_op, _event_id_attr
 from .params import RDMARemoteCopyParams, UDMARemoteCopyParams
 
 
@@ -90,7 +90,7 @@ def quiet(
     if rdma:
         operands.extend(_build_scratch_operands(name, True, params.ub_workspace, params.event_id))
         attributes["event_id"] = _event_id_attr(name, params.event_id)
-    mlir_ir.Operation.create(
+    _create_dist_op(
         name,
         operands=operands,
         attributes=attributes,
@@ -140,7 +140,7 @@ def signal_op(signal_var: Tensor, signal_val: IndexLike, signal_op: SignalOp, pe
     name = "tla_dist.signal_op"
     ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
     operands = [ptr, scalar, _signal_code(signal_op, loc), _as_integer_value(pe, 32, loc=loc)]
-    mlir_ir.Operation.create(name, operands=operands, loc=loc)
+    _create_dist_op(name, operands=operands, loc=loc)
 
 
 @dsl_user_op
@@ -148,9 +148,7 @@ def signal_wait(signal_var: Tensor, signal_op: ComparisonType, signal_val: Index
     """Compare the first local Int32 element of signal_var with signal_val using signal_op and return the observed value."""
     name = "tla_dist.signal_wait"
     ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
-    op = mlir_ir.Operation.create(
-        name, operands=[ptr, _comparison_code(signal_op, loc), scalar], results=[scalar.type], loc=loc
-    )
+    op = _create_dist_op(name, operands=[ptr, _comparison_code(signal_op, loc), scalar], results=[scalar.type], loc=loc)
     return Int32(op.results[0])
 
 
@@ -159,7 +157,7 @@ def wait_op(signal_var: Tensor, signal_op: ComparisonType, signal_val, *, loc=No
     """Wait until the first element of signal_var satisfies the comparison with signal_val."""
     name = "tla_dist.wait_op"
     ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
-    mlir_ir.Operation.create(name, operands=[ptr, _comparison_code(signal_op, loc), scalar], loc=loc)
+    _create_dist_op(name, operands=[ptr, _comparison_code(signal_op, loc), scalar], loc=loc)
 
 
 @dsl_user_op
@@ -167,4 +165,4 @@ def wait(signal_var: Tensor, signal_val, *, loc=None) -> None:
     """Wait until the first local integer or Float32 element differs from signal_val."""
     name = "tla_dist.wait"
     ptr, scalar = _build_signal_wait_operands(name, signal_var, signal_val, loc)
-    mlir_ir.Operation.create(name, operands=[ptr, scalar], loc=loc)
+    _create_dist_op(name, operands=[ptr, scalar], loc=loc)

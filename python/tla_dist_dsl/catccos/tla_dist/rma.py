@@ -22,6 +22,7 @@ from catlass.tla.typing import Tensor
 from ._comm import (
     _as_integer_value,
     _build_scratch_operands,
+    _create_dist_op,
     _event_id_attr,
     _tensor_descriptor,
 )
@@ -131,7 +132,7 @@ def _build_nbi(
         attributes["atomic_add"] = mlir_ir.UnitAttr.get()
     if compact:
         attributes["compact"] = mlir_ir.UnitAttr.get()
-    mlir_ir.Operation.create(
+    _create_dist_op(
         operation_name,
         operands=operands,
         attributes=attributes,

@@ -35,7 +35,7 @@ module {
       %local = tla.inttoptr %address : i64 -> !tla.ptr<i32, gm, 4>
       %remote = tla_dist.shmem_ptr %local, %pe : !tla.ptr<i32, gm, 4> -> !tla.ptr<i32, gm, 4>
       %remote_addr = tla.ptrtoint %remote : !tla.ptr<i32, gm, 4> -> i64
-      tla.arch.store_bypass_dcache %remote_addr, %value
+      tla.arch.store_bypass_dcache %remote_addr, %value : i32
       "tla_dist.wait"(%remote, %value) : (!tla.ptr<i32, gm, 4>, i32) -> ()
     }) : () -> ()
     tla.return

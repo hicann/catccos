@@ -20,6 +20,7 @@ import catccos  # noqa: F401
 pytest.importorskip("catlass._mlir.ir")
 from catccos import tla_dist
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
+from catlass import tla
 
 MODULES = {
     transport: runpy.run_path(str(Path(__file__).parent / f"end_to_end/test_remote_copy_{transport}.py"))
@@ -42,21 +43,21 @@ def require_rdma():
 
 def kernel_args(module, test):
     def tensor(stride):
-        value = tla_dist.make_fake_tensor(
-            tla_dist.Float32,
+        value = tla.make_fake_tensor(
+            tla.Float32,
             (test.total_rows, stride),
             (stride, 1),
-            addrspace=tla_dist.AddressSpace.gm,
-            layout_tag=tla_dist.arch.RowMajor,
+            addrspace=tla.AddressSpace.gm,
+            layout_tag=tla.arch.RowMajor,
         )
         return value.mark_layout_dynamic() if test.dynamic else value
 
     args = [tensor(test.dst_stride), tensor(test.src_stride)]
     if test.kernel in (module["quiet_observe"], module["get_then_put"]):
         args.append(tensor(test.dst_stride))
-    args.append(tla_dist.Int32(1))
+    args.append(tla.Int32(1))
     if test.kernel is module["empty_copy"]:
-        args.append(tla_dist.Int32(0))
+        args.append(tla.Int32(0))
     args.append(test.case)
     return tuple(args)
 
@@ -97,17 +98,12 @@ def test_e2e_kernel_compiles(tmp_path, transport, test, request):
         if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/"))
     ],
 )
-def test_e2e_kernel_links(tmp_path, transport, test, request):
-    from catccos.tla_dist import compiler as compiler_module
+def test_e2e_kernel_links(kernel_cache, transport, test, request):
+    from catlass import execution
 
     if transport == "rdma":
         request.getfixturevalue("require_rdma")
-    if resolve_tla_dist_compile() is None or compiler_module._execution._find_hivmc_a5() is None:
-        pytest.skip("build the DSL compiler and configure CANN to check device linkage")
-    artifact = tla_dist.compile(
-        test.kernel,
-        type_args=kernel_args(MODULES[transport], test),
-        arch_scope="aic.c310" if test.case.mixed_kernel else "aiv.c310",
-        cache_dir=tmp_path,
-    )
+    if execution._find_hivmc_a5() is None:
+        pytest.skip("configure CANN to check device linkage")
+    artifact = tla_dist.compile(test.kernel, *kernel_args(MODULES[transport], test))
     assert artifact.kernel_binary_path.is_file()

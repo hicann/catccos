@@ -21,6 +21,5 @@ std::unique_ptr<mlir::Pass> createLowerShmemPtrAndSignalOrWaitPass();
 std::unique_ptr<mlir::Pass> createPrepareCommFlagsPass();
 std::unique_ptr<mlir::Pass> createLowerCommPass();
 void registerTlaDistPasses();
-void buildTlaDistPipeline(mlir::OpPassManager& manager);
 
 } // namespace tla_dist

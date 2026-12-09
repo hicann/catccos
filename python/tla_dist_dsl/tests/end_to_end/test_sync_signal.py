@@ -110,8 +110,8 @@ def run_case(runtime, allocate, case):
             expected_words[0, SIGNAL_INDEX] = incoming
             expected_observed[0, 0] = incoming
         args = (
-            tla_dist.from_dlpack(words, layout_tag=tla.arch.RowMajor),
-            tla_dist.from_dlpack(observed, layout_tag=tla.arch.RowMajor),
+            tla.from_dlpack(words, layout_tag=tla.arch.RowMajor),
+            tla.from_dlpack(observed, layout_tag=tla.arch.RowMajor),
             tla.Int32(rank),
             tla.Int32(pe),
         )

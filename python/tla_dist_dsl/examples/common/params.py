@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from catccos import tla_dist as tla
+from catlass import tla
 
 
 @dataclass(frozen=True)
