@@ -102,6 +102,8 @@ mlir::LogicalResult tla_dist::RmaBatchOp::verify()
     if (getBody().empty() || getBody().front().empty() ||
         !mlir::isa<BatchEndOp>(getBody().front().back()))
         return emitOpError("requires one normal batch_end terminator");
+    if (getBody().front().getNumArguments() != 0)
+        return emitOpError("batch entry must not have block arguments");
     bool put = false, get = false;
     auto walk = getBody().walk([&](mlir::Operation* op) {
         if (mlir::isa<BatchPutNbiOp>(op)) put = true;

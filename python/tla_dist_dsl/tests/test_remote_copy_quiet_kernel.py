@@ -107,3 +107,39 @@ def test_e2e_kernel_links(kernel_cache, transport, test, request):
         pytest.skip("configure CANN to check device linkage")
     artifact = tla_dist.compile(test.kernel, *kernel_args(MODULES[transport], test))
     assert artifact.kernel_binary_path.is_file()
+
+
+BATCH_MODULE = runpy.run_path(str(Path(__file__).parent / "end_to_end/test_rma_batch_udma.py"))
+BATCH_KERNEL = BATCH_MODULE["make_kernel"]()
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=case.name) for case in BATCH_MODULE["iter_cases"]()])
+def test_rma_batch_e2e_kernel_compiles(tmp_path, case):
+    compiler = resolve_tla_dist_compile()
+    if compiler is None:
+        pytest.skip("build the DSL compiler to compile batch E2E")
+    source = tmp_path / "batch.mlir"
+    source.write_text(BATCH_KERNEL.dump_mlir(type_args=BATCH_MODULE["kernel_type_args"](case, 3 if case.multi_pe else 2)))
+    result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "tla_dist." not in result.stdout
+    assert "call @shmem_udma_batch_begin(" in result.stdout
+    assert f"call @shmem_udma_batch_end_{case.mode}(" in result.stdout
+    # quiet is the sole communication completion boundary in this kernel.
+    assert "tla_dist_auto_barrier_all" not in result.stdout
+    assert "call @shmem_udma_quiet(" in result.stdout
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param(case, id=case.name) for case in BATCH_MODULE["iter_cases"]()
+    if case.name.startswith(("completion/", "sparse/", "middle-empty/", "capacity/", "parallel-qp/", "long-short/", "large-segment/", "mixed-dtype/", "multi-pe/", "padded/"))
+])
+def test_rma_batch_e2e_kernel_links(tmp_path, case):
+    from catccos.tla_dist import compiler as compiler_module
+
+    if resolve_tla_dist_compile() is None or compiler_module._execution._find_hivmc_a5() is None:
+        pytest.skip("build the DSL compiler and configure CANN to link batch E2E")
+    artifact = tla_dist.compile(BATCH_KERNEL,
+        type_args=BATCH_MODULE["kernel_type_args"](case, 3 if case.multi_pe else 2),
+        arch_scope="aic.c310" if case.mixed else "aiv.c310", cache_dir=tmp_path)
+    assert artifact.kernel_binary_path.is_file()

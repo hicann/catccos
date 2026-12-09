@@ -280,13 +280,136 @@ int main() {
 
 
 def test_while_else_cannot_jump_out_of_batch():
-    node = ast.parse("""
+    node = (
+        ast.parse("""
 for outer in values:
     with rma.batch(pe, params) as batch:
         while False:
             pass
         else:
             break
-""").body[0].body[0]
+""")
+        .body[0]
+        .body[0]
+    )
     with pytest.raises(ValueError, match="break"):
         scope_module().validate_scope(node)
+
+
+def batch_cases_module():
+    import runpy
+
+    return runpy.run_path(str(ROOT / "tests/end_to_end/test_rma_batch_udma.py"))
+
+
+def test_e2e_cases_have_real_sparse_empty_completion_and_ring_pressure():
+    module = batch_cases_module()
+    cases = list(module["iter_cases"]())
+    names = {case.name for case in cases}
+    assert len(names) == len(cases)
+    for mode in ("get", "put"):
+        for dtype in ("float32", "bfloat16"):
+            assert f"large-segment/{mode}/{dtype}" in names
+            assert f"parallel-qp/{mode}/{dtype}" in names
+            selected = next(
+                case for case in cases if case.name == f"middle-empty/{mode}/{dtype}"
+            )
+            assert [i for i in range(selected.count) if selected.live(i)] == [
+                0,
+                2,
+                3,
+                5,
+                6,
+                8,
+                9,
+            ]
+            assert {
+                case.capacity
+                for case in cases
+                if case.name.startswith(f"capacity/{mode}/{dtype}/")
+            } == {None, 1, 3, 4, 8}
+            for case in cases:
+                if case.name == f"large-segment/{mode}/{dtype}":
+                    assert (
+                        case.columns * (2 if dtype == "bfloat16" else 4)
+                        == 256 * 1024 * 1024 + 64
+                    )
+                    assert (
+                        case.stride - case.columns == 32
+                    )  # 16 tail elements, 16 untouched guard
+                    assert case.observe == (mode == "get")
+                    assert case.reuse == (mode == "put")
+        pressure = next(case for case in cases if case.name == f"cq-rounds/{mode}")
+        assert (
+            (pressure.count + pressure.capacity - 1) // pressure.capacity
+        ) * pressure.rounds > 32768
+        reuse = next(case for case in cases if case.name == f"scope-reuse/{mode}")
+        assert reuse.scopes == 3 and reuse.total_rows() == reuse.scopes * reuse.count
+
+
+def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses():
+    from types import SimpleNamespace
+
+    np = pytest.importorskip("numpy")
+    module = batch_cases_module()
+
+    class Vector(np.ndarray):
+        def to(self, dtype):
+            return self.astype(dtype)
+
+    shim = SimpleNamespace(
+        int16=np.int16,
+        int32=np.int32,
+        int64=np.int64,
+        arange=lambda first, last, dtype: np.arange(first, last, dtype=dtype).view(
+            Vector
+        ),
+    )
+    for bits in (16, 32):
+        for rank in (0, 1, 2):
+            for start in (0, 8192, 16384, 524288, 67108864):
+                actual = module["payload"](shim, 64, start, rank, bits, 0)
+                expected = [
+                    module["payload_word"](index, rank, bits)
+                    for index in range(start, start + 64)
+                ]
+                assert list(actual) == expected
+        # The previous 8192-word periodic pattern hid these address swaps.
+        first = module["payload"](shim, 2, 2, 1, bits)
+        later = module["payload"](shim, 2, 8194, 1, bits)
+        assert tuple(first) != tuple(later)
+        # Replacement oracle chunks may begin before a guarded source view.
+        words = module["payload"](shim, 32, -16, 1, bits, 3)
+        assert words[16] == -(1 << (bits - 1))
+        assert words[17] == (32705 if bits == 16 else 2143289345)
+
+
+def test_e2e_completion_has_no_collective_between_quiet_and_observation():
+    tree = ast.parse((ROOT / "tests/end_to_end/test_rma_batch_udma.py").read_text())
+    kernel = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "kernel"
+    )
+    calls = [node for node in ast.walk(kernel) if isinstance(node, ast.Call)]
+    assert not any(
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr in ("barrier_all", "barrier", "sync_all")
+        for call in calls
+    )
+    quiet = [
+        call
+        for call in calls
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "quiet"
+    ]
+    consumers = [
+        call
+        for call in calls
+        if isinstance(call.func, ast.Name) and call.func.id == "copy_local"
+    ]
+    assert len(quiet) == 1 and len(consumers) == 2
+    assert all(call.lineno > quiet[0].lineno for call in consumers)
+    assert [
+        [arg.id for arg in call.args[:2]]
+        for call in sorted(consumers, key=lambda call: call.lineno)
+    ] == [["observed", "dst"], ["src", "replacement"]]

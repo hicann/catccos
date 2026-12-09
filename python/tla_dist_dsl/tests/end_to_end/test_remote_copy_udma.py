@@ -350,7 +350,7 @@ class Runtime:
         self.check_errors(error)
         return artifact
 
-    def launch(self, artifact, *args):
+    def launch(self, artifact, *args, block_num=1):
         error = None
         try:
             self.torch.npu.synchronize()
@@ -360,7 +360,7 @@ class Runtime:
         self.shmem.barrier_all()
         error = None
         try:
-            artifact(*args, block_num=1)
+            artifact(*args, block_num=block_num)
             self.torch.npu.synchronize()
         except Exception as exc:
             error = f"kernel execution failed: {type(exc).__name__}: {exc}"
@@ -394,7 +394,7 @@ class Runtime:
 
 
 @contextmanager
-def initialized_runtime():
+def initialized_runtime(*, heap_size=64 * 1024 * 1024):
     import torch
 
     torch.distributed.init_process_group(backend="gloo", timeout=timedelta(seconds=180))
@@ -429,7 +429,7 @@ def initialized_runtime():
                         uid=uid[0],
                         rank=runtime.rank,
                         world_size=runtime.world_size,
-                        heap_size=64 * 1024 * 1024,
+                        heap_size=heap_size,
                         device_id=local_rank,
                         transport="udma",
                         qp_num=2,

@@ -37,3 +37,24 @@ module {
 // Adding a scalar pipe barrier is illegal even though it is not tla_dist.
 // RUN: sed 's/"tla_dist.batch_end"()/"tla.pipe_barrier"() {pipe = #tla.pipe<all>} : () -> ()\n        "tla_dist.batch_end"()/g' %t/batch.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=SYNC
 // SYNC: synchronization is not supported inside RMA batch
+
+// RUN: not %tla_dist_compile %t/block-argument.mlir -o - 2>&1 | %filecheck %s --check-prefix=ARGUMENT
+// ARGUMENT: batch entry must not have block arguments
+
+//--- block-argument.mlir
+!gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
+!ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
+module {
+  tla.func @block_argument(%dst: !gm, %src: !gm, %pe: i64, %qp: i64) {
+    "tla.vector"() ({
+      %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
+      %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
+      "tla_dist.rma_batch"(%pe, %qp, %ub) ({
+      ^bb0(%injected: i64):
+        "tla_dist.batch_put_nbi"(%dst, %src) : (!gm, !gm) -> ()
+        "tla_dist.batch_end"() : () -> ()
+      }) {max_wqes = 4 : i32, event_id = 0 : i32, transport = "udma"} : (i64, i64, !ub) -> ()
+    }) : () -> ()
+    tla.return
+  }
+}
