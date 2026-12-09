@@ -223,7 +223,11 @@ scopes on one queue before one quiet. `padded/` uses different source/destinatio
 row strides. Every source/destination view has guard rows (ordinary cases) and
 padding, checked independently. Payload uses an address/rank/slot tag; adjacent
 BF16 raw words jointly encode the 32-bit address tag, avoiding short periodic
-patterns in stress cases. Signed zero and NaN bit patterns are checked as integers.
+patterns in stress cases. Tags explicitly reserve 27 address bits, 3 PE bits
+and 2 slot bits; the script supports at most eight PEs and rejects out-of-domain
+ranks, slots and addresses. FP32 word indices and BF16 pair indices for all
+current large cases fit the 27-bit address field. Signed zero and NaN use two
+explicit exception words and are checked as integers.
 
 `long-short/` submits a 4 MiB+64 B request then a 16-element tail.
 `large-segment/` submits one 256 MiB+64 B logical request (two physical WQEs) then

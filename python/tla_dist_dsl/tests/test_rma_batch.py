@@ -378,10 +378,58 @@ def test_e2e_payload_vector_matches_scalar_and_distinguishes_pressure_addresses(
         first = module["payload"](shim, 2, 2, 1, bits)
         later = module["payload"](shim, 2, 8194, 1, bits)
         assert tuple(first) != tuple(later)
-        # Replacement oracle chunks may begin before a guarded source view.
-        words = module["payload"](shim, 32, -16, 1, bits, 3)
-        assert words[16] == -(1 << (bits - 1))
-        assert words[17] == (32705 if bits == 16 else 2143289345)
+        # Out-of-domain guard positions must be masked by the caller, never
+        # silently wrapped into a payload tag.
+        with pytest.raises(ValueError, match="27-bit domain"):
+            module["payload"](shim, 32, -16, 1, bits, 3)
+
+        # Concrete QA reproductions: these exact pairs collided on b33dcede.
+        if bits == 32:
+            earlier = module["payload"](shim, 1, 16777220, 0, bits)
+            other_pe = module["payload"](shim, 1, 4, 1, bits)
+        else:
+            earlier = module["payload"](shim, 2, 33554436, 0, bits)
+            other_pe = module["payload"](shim, 2, 4, 1, bits)
+        assert tuple(earlier) != tuple(other_pe)
+        assert [module["payload_word"](16777220, 0, 32)] != [
+            module["payload_word"](4, 1, 32)
+        ]
+        assert tuple(
+            module["payload_word"](33554436 + i, 0, 16) for i in range(2)
+        ) != tuple(module["payload_word"](4 + i, 1, 16) for i in range(2))
+
+        # Every current large-case root fits the address domain. Validate its
+        # last pair/word against all PE/slot domains, not just the first words.
+        case = next(
+            case
+            for case in module["iter_cases"]()
+            if case.name
+            == f"large-segment/get/{'bfloat16' if bits == 16 else 'float32'}"
+        )
+        last = case.total_rows() * case.stride
+        assert (last - 1 if bits == 32 else (last - 1) // 2) < 1 << 27
+        for boundary in (last - 2, (1 << 27) * (2 if bits == 16 else 1) - 2):
+            markers = set()
+            for rank in range(8):
+                for slot in range(4):
+                    actual = module["payload"](shim, 2, boundary, rank, bits, slot)
+                    expected = [
+                        module["payload_word"](boundary + i, rank, bits, slot)
+                        for i in range(2)
+                    ]
+                    assert list(actual) == expected
+                    markers.add(tuple(actual))
+            assert len(markers) == 8 * 4
+        for rank, slot in ((8, 0), (-1, 0), (0, 4), (0, -1)):
+            with pytest.raises(ValueError, match="rank < 8 and slot < 4"):
+                module["payload"](shim, 1, 4, rank, bits, slot)
+            with pytest.raises(ValueError, match="rank < 8 and slot < 4"):
+                module["payload_word"](4, rank, bits, slot)
+        outside = (1 << 27) * (2 if bits == 16 else 1)
+        with pytest.raises(ValueError, match="27-bit domain"):
+            module["payload"](shim, 1, outside, 0, bits)
+        with pytest.raises(ValueError, match="27-bit domain"):
+            module["payload_word"](outside, 0, bits)
 
 
 def test_e2e_completion_has_no_collective_between_quiet_and_observation():

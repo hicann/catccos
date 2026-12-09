@@ -350,23 +350,48 @@ def make_kernel():
     return kernel
 
 
+PAYLOAD_ADDRESS_BITS = 27
+PAYLOAD_MAX_RANKS = 8
+PAYLOAD_SLOTS = 4
+
+
+def _payload_domain(rank, bits, slot):
+    if bits not in (16, 32):
+        raise ValueError("payload requires 16-bit or 32-bit storage words")
+    if not 0 <= rank < PAYLOAD_MAX_RANKS or not 0 <= slot < PAYLOAD_SLOTS:
+        raise ValueError("payload domain requires rank < 8 and slot < 4")
+    return (rank << PAYLOAD_ADDRESS_BITS) | (slot << 30)
+
+
 def payload_word(index, rank, bits, slot=0):
-    """Reference word; BF16 adjacent pairs jointly encode a unique address tag."""
+    """Reference word; adjacent BF16 words encode one full 32-bit tag.
+
+    Tag fields are address[26:0], rank[29:27], slot[31:30]. The two
+    signed-zero/NaN words are explicit exceptions to address uniqueness.
+    """
+    domain = _payload_domain(rank, bits, slot)
+    address = index if bits == 32 else index // 2
+    if index < 0 or address >= 1 << PAYLOAD_ADDRESS_BITS:
+        raise ValueError("payload address exceeds its 27-bit domain")
     if index == 0:
         return -(1 << (bits - 1))
     if index == 1:
         return 32705 if bits == 16 else 2143289345
-    tag = index if bits == 32 else index // 2
-    tag += rank * 0x1000000 + slot * 0x10000000
-    word = (tag * 0x9E3779B1) & 0xFFFFFFFF
+    word = ((address | domain) * 0x9E3779B1) & 0xFFFFFFFF
     if bits == 16:
         word = (word >> (16 if index % 2 else 0)) & 0xFFFF
     return word - (1 << bits) if word >= 1 << (bits - 1) else word
 
 
 def payload_at(torch, index, rank, bits, slot=0, special_start=0):
-    tag = index if bits == 32 else index // 2
-    word = ((tag + rank * 0x1000000 + slot * 0x10000000) * 0x9E3779B1) & 0xFFFFFFFF
+    domain = _payload_domain(rank, bits, slot)
+    address = index if bits == 32 else index // 2
+    if bool((index < 0).any()) or bool((address >= 1 << PAYLOAD_ADDRESS_BITS).any()):
+        raise ValueError("payload address exceeds its 27-bit domain")
+    tag = address | domain
+    # Split the product to keep intermediate CPU int64 values below 2**63,
+    # including the rank7/slot3/domain-end boundary.
+    word = (((tag & 0xFFFF) * 0x9E3779B1) + (((tag >> 16) * 0x79B1) << 16)) & 0xFFFFFFFF
     if bits == 16:
         word = (word >> ((index % 2) * 16)) & 0xFFFF
     result = word.to(torch.int16 if bits == 16 else torch.int32)
@@ -451,8 +476,12 @@ def run_case(runtime, kernel, case):
                 dtype = getattr(torch, dtype_name)
                 bits = 16 if dtype == torch.bfloat16 else 32
                 raw_dtype = torch.int16 if bits == 16 else torch.int32
-                src_root = shmem.symmetric_tensor((nrows + 2 * guard, source_stride), dtype)
-                dst_root = shmem.symmetric_tensor((nrows + 2 * guard, target_stride), dtype)
+                src_root = shmem.symmetric_tensor(
+                    (nrows + 2 * guard, source_stride), dtype
+                )
+                dst_root = shmem.symmetric_tensor(
+                    (nrows + 2 * guard, target_stride), dtype
+                )
                 allocations.extend((src_root, dst_root))
                 src = src_root[guard : guard + nrows]
                 dst = dst_root[guard : guard + nrows]
@@ -470,7 +499,9 @@ def run_case(runtime, kernel, case):
                         ).to(src.device)
                     )
                 dst_root.view(raw_dtype).fill_(-1)
-                arguments.extend((_tensor(runtime, dst, True), _tensor(runtime, src, True)))
+                arguments.extend(
+                    (_tensor(runtime, dst, True), _tensor(runtime, src, True))
+                )
                 roots.append((dst_root, src_root, nrows, bits, slot, active))
             primary_dtype = getattr(torch, case.dtype)
             observed = torch.empty(
@@ -478,9 +509,9 @@ def run_case(runtime, kernel, case):
                 dtype=primary_dtype,
                 device=src.device,
             )
-            observed.view(torch.int16 if case.dtype == "bfloat16" else torch.int32).fill_(
-                -1
-            )
+            observed.view(
+                torch.int16 if case.dtype == "bfloat16" else torch.int32
+            ).fill_(-1)
             replacement = torch.empty(
                 (rows, case.stride) if case.reuse else (1, 16),
                 dtype=primary_dtype,
@@ -512,7 +543,9 @@ def run_case(runtime, kernel, case):
                 tla_dist.Int32(1),
             ]
         except Exception as exc:  # noqa: BLE001 - gather preparation failures on every rank
-            preparation_error = f"batch input preparation failed: {type(exc).__name__}: {exc}"
+            preparation_error = (
+                f"batch input preparation failed: {type(exc).__name__}: {exc}"
+            )
         runtime.check_errors(preparation_error)
         artifact = runtime.compile(
             kernel,
@@ -548,13 +581,11 @@ def run_case(runtime, kernel, case):
                             special_start=guard * stride,
                         )
                         if slot == 0 and case.reuse and case.count:
-                            replaced = payload(
-                                torch,
-                                size,
-                                start - guard * stride,
-                                runtime.rank,
-                                bits,
-                                3,
+                            # Guard positions are not overwritten; use a valid
+                            # dummy address there before applying the valid mask.
+                            replacement_index = (index - guard * stride).clamp_min(0)
+                            replaced = payload_at(
+                                torch, replacement_index, runtime.rank, bits, 3
                             )
                             want[valid] = replaced[valid]
                     else:
@@ -641,6 +672,8 @@ def main():
         768 * 1024 * 1024 if any(case.large for case in cases) else 64 * 1024 * 1024
     )
     with initialized_runtime(heap_size=heap_size) as runtime:
+        if not 2 <= runtime.world_size <= PAYLOAD_MAX_RANKS:
+            raise RuntimeError("payload domains support 2 through 8 ranks")
         if any(case.multi_pe for case in cases) and runtime.world_size < 3:
             cases = [case for case in cases if not case.multi_pe]
             if not cases:
