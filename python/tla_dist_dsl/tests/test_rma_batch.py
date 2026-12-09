@@ -461,3 +461,36 @@ def test_e2e_completion_has_no_collective_between_quiet_and_observation():
         [arg.id for arg in call.args[:2]]
         for call in sorted(consumers, key=lambda call: call.lineno)
     ] == [["observed", "dst"], ["src", "replacement"]]
+
+
+def test_e2e_factory_binds_dsl_modules_as_globals(monkeypatch):
+    """The pinned AST planner intentionally excludes closure module aliases."""
+    import inspect
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    class Constexpr:
+        def __class_getitem__(cls, item):
+            return object
+
+    tla = SimpleNamespace(
+        jit=lambda fn: fn,
+        kernel=lambda fn: fn,
+        Tensor=object,
+        Int32=int,
+        Constexpr=Constexpr,
+    )
+    catlass = ModuleType("catlass")
+    catlass.tla = tla
+    catccos = ModuleType("catccos")
+    catccos.tla_dist = object()
+    monkeypatch.setitem(sys.modules, "catlass", catlass)
+    monkeypatch.setitem(sys.modules, "catccos", catccos)
+    module = batch_cases_module()
+    kernel = module["make_kernel"]()
+    helper = inspect.getclosurevars(kernel).nonlocals["copy_local"]
+    for fn in (kernel, helper):
+        assert "tla" not in fn.__code__.co_freevars
+        assert "tla_dist" not in fn.__code__.co_freevars
+        assert fn.__globals__["tla"] is tla
+        assert fn.__globals__["tla_dist"] is catccos.tla_dist

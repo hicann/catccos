@@ -787,7 +787,7 @@ def test_rma_batch_region_and_dynamic_loop(capacity, mode):
             tla_dist.quiet(1, params)
 
     text = kernel.dump_mlir(
-        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32)
+        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(5))
     )
     assert '"tla_dist.rma_batch"' in text
     assert f'"tla_dist.batch_{mode}_nbi"' in text

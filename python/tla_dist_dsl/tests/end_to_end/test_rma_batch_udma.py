@@ -145,6 +145,9 @@ def iter_cases():
 
 
 def make_kernel():
+    # The pinned AST planner recognizes DSL modules in function globals.
+    # Lazy global imports keep --list portable without capturing module aliases.
+    global tla, tla_dist
     from catlass import tla
 
     from catccos import tla_dist
