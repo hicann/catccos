@@ -120,16 +120,30 @@ def run_case(runtime, allocate, case):
     runtime.check_errors(error)
 
     if case == "collectives":
-        import shmem
+        from shmem_fixture import cleanup_after
 
-        team = shmem.team_split_strided(shmem.ACLSHMEM_TEAM_WORLD, 0, 1, runtime.world_size)
-        runtime.check_errors(f"team creation failed: {team}" if team < 0 else None)
-        try:
+        shmem = runtime.shmem
+
+        def create_team():
+            team = shmem.team_split_strided(shmem.ACLSHMEM_TEAM_WORLD, 0, 1, runtime.world_size)
+            if team < 0:
+                raise RuntimeError(f"status {team}")
+            return team
+
+        team = runtime.phases.run("team_split_strided", create_team, uncertain_on_error=True)
+
+        def destroy_team():
+            if runtime.phases.usable:
+                runtime.phases.run(
+                    "team_destroy",
+                    lambda: shmem.team_destroy(team),
+                    uncertain_on_error=True,
+                )
+
+        with cleanup_after(destroy_team):
             args = (*args, tla.Int32(team))
             artifact = runtime.compile(collective_visibility, *args)
             runtime.launch(artifact, *args)
-        finally:
-            shmem.team_destroy(team)
     else:
         artifact = runtime.compile(signal_exchange, *args, update, wait, local)
         runtime.launch(artifact, *args)
@@ -161,8 +175,10 @@ def main():
         parser.error("launch with torchrun --standalone --nproc-per-node=2")
     from test_remote_copy_mte import initialized_runtime
 
+    selected_cases = (options.case,) if options.case else cases
     with initialized_runtime() as runtime:
-        for case in (options.case,) if options.case else cases:
+        runtime.phases.agree("signal synchronization cases", selected_cases)
+        for case in selected_cases:
             if case == "add/signal_wait" and not supports_peer_dma_add(runtime):
                 if runtime.rank == 0:
                     print(f"SKIP {case}: peer DMA_ADD unavailable", flush=True)
