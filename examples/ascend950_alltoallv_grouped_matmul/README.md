@@ -7,6 +7,12 @@
    bash scripts/build.sh
    ```
 
+   默认编译 `remote_atomic`，通过跨卡原子加更新目标卡的进度计数器。在不支持跨卡原子加的 PCIe 链路上，请用以下命令编译 `local_atomic`，由本卡更新进度、对端读取。所有 rank 须使用同一策略。
+
+   ```bash
+   CATCCOS_ALLTOALLV_REMOTE_ATOMIC=OFF bash scripts/build.sh
+   ```
+
 2. **运行 `ascend950_alltoallv_grouped_matmul` 示例程序**
    在示例目录下执行运行脚本：
    ```bash

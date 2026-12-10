@@ -79,14 +79,19 @@ struct BlockCommSchedulerAllToAllVAllGather {
     uint32_t GetCommLoops() const { return commLoops; }
 
     CATLASS_DEVICE
-    uint32_t GetActualReceiveAccum(uint32_t commIdx) const
+    uint32_t GetReceiveBlocks(uint32_t commIdx, uint32_t srcRankIdx) const
     {
         auto commTokens = commShape.row();
+        auto actualTokens = Min(commTokens, ClipSub(outputSplitList[srcRankIdx], commIdx * commTokens));
+        return Numel(CeilDiv(MatrixCoord{actualTokens, problemShape.k()}, blockShape));
+    }
+
+    CATLASS_DEVICE
+    uint32_t GetActualReceiveAccum(uint32_t commIdx) const
+    {
         int64_t actualReceivedAccum = 0;
         for (uint32_t rankIdx = 0; rankIdx < problemShape.rankSize(); ++rankIdx) {
-            auto actualTokens = Min(commTokens, ClipSub(outputSplitList[rankIdx], commIdx * commTokens));
-            MatrixCoord actualReceiveShape{actualTokens, problemShape.k()};
-            actualReceivedAccum += Numel(CeilDiv(actualReceiveShape, blockShape));
+            actualReceivedAccum += GetReceiveBlocks(commIdx, rankIdx);
         }
         return actualReceivedAccum;
     }

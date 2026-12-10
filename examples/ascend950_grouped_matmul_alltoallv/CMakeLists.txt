@@ -9,5 +9,5 @@
 catccos_example_add_executable(
     ascend950_grouped_matmul_alltoallv
     SOURCES main.cpp
-    COMPILE_DEFINITIONS CATLASS_ARCH=3510
+    COMPILE_DEFINITIONS CATLASS_ARCH=3510 ${CATCCOS_ALLTOALLV_PROGRESS_DEF}
 )

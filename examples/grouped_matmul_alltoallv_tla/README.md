@@ -1,13 +1,19 @@
 ### 使用方式
 
-1. **编译项目**  
+1. **编译项目**
    进入示例目录并执行编译脚本：
    ```bash
    cd examples/grouped_matmul_alltoallv_tla
    bash scripts/build.sh
    ```
 
-2. **运行GroupedMatMul-AllToAllV-TLA示例程序**  
+   默认编译 `remote_atomic`，通过跨卡原子加更新目标卡的进度计数器。在不支持跨卡原子加的 PCIe 链路上，请用以下命令编译 `local_atomic`，由本卡更新进度、对端读取。所有 rank 须使用同一策略。
+
+   ```bash
+   CATCCOS_ALLTOALLV_REMOTE_ATOMIC=OFF bash scripts/build.sh
+   ```
+
+2. **运行GroupedMatMul-AllToAllV-TLA示例程序**
    在示例目录下执行运行脚本：
    ```bash
    bash scripts/run.sh <device_list> [ep_size] [expert_num]
@@ -26,6 +32,6 @@
        bash scripts/run.sh 6,7 2 8
        ```
 
-   - **配置计算规模**：  
-     矩阵形状参数（M、K、N）可在配置文件 `scripts/test_shapes.csv` 中进行设置。  
+   - **配置计算规模**：
+     矩阵形状参数（M、K、N）可在配置文件 `scripts/test_shapes.csv` 中进行设置。
      修改该文件以定义测试用例的输入维度。

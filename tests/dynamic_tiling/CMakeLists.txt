@@ -109,7 +109,7 @@ function(add_impl_share_lib NAME)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     set(EXTRA_DEFS "")
-    foreach(DEF ${ARG_COMPILE_DEFINITIONS})
+    foreach(DEF ${ARG_COMPILE_DEFINITIONS} ${CATCCOS_ALLTOALLV_PROGRESS_DEF})
         list(APPEND EXTRA_DEFS "-D${DEF}")
     endforeach()
 

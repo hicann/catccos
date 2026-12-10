@@ -91,6 +91,7 @@ struct Ascend950AllToAllVGroupedMatmulConfig {
 
     using Kernel = DGemm::Kernel::Ascend950AllToAllVGroupedMatmul<
         ProblemShape, BlockMmad, BlockComm, BlockMmadScheduler, BlockScheduler, WORKSPACE_STAGES>;
+    static_assert(Kernel::REQUIRED_SYMMETRIC_BYTES <= SHMEM_BUFF_BYTES, "Peer progress slots exceed symmetric buffer");
 
     using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 };

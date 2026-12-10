@@ -17,6 +17,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
 
+#include "catccos/comm/tile/tile_peer_progress.hpp"
 #include "catccos/catccos.hpp"
 #include "catccos/layout/dist_matrix.hpp"
 #ifdef ENABLE_TIMER
@@ -30,7 +31,7 @@ using Catlass::MatrixCoord;
 
 template <
     class ProblemShape_, class BlockMmad_, class BlockComm_, class BlockMmadScheduler_, class BlockCommScheduler_,
-    uint32_t WORKSPACE_STAGES_>
+    uint32_t WORKSPACE_STAGES_, Comm::Tile::PeerProgressMode ProgressMode = Comm::Tile::DEFAULT_PEER_PROGRESS>
 class Ascend950AllToAllVGroupedMatmul {
 public:
     using ProblemShape = ProblemShape_;
@@ -58,6 +59,13 @@ public:
     static constexpr uint32_t L1_TILE_M = tla::get<0>(L1TileShape{});
     static constexpr uint32_t L1_TILE_N = tla::get<1>(L1TileShape{});
     static constexpr uint32_t L1_TILE_K = tla::get<2>(L1TileShape{});
+
+    using PeerProgress =
+        Comm::Tile::TilePeerProgress<ProgressMode, BlockCommScheduler::MoeConstraints::RANK_SIZE_LIMIT>;
+    static constexpr uint64_t MMAD_FINISH_OFFSET = 200 * 1024 * 1024 * sizeof(half);
+    static constexpr uint64_t COMM_FINISH_OFFSET = MMAD_FINISH_OFFSET + PeerProgress::SLOT_BYTES;
+    static constexpr uint64_t REQUIRED_SYMMETRIC_BYTES =
+        COMM_FINISH_OFFSET + uint64_t{PeerProgress::SLOT_COUNT} * PeerProgress::SLOT_BYTES;
 
     struct Params {
         ProblemShape problemShape;
@@ -141,14 +149,9 @@ public:
         typename BlockComm::TileRemoteCopy::Params tileParams{args.commTileShape};
         BlockCommParams blockCommParams{args.commBlockShape, tileParams};
 
-        constexpr size_t IPC_BUFF_MAX_SIZE = 200 * 1024 * 1024 * sizeof(half);
-        constexpr size_t SYNC_UNIT_SIZE = 4 * sizeof(int64_t);
-        uint64_t symmetricOffset = 0;
-        auto gmSymmetric = args.ptrSymmetric + symmetricOffset;
-        symmetricOffset += IPC_BUFF_MAX_SIZE;
-        auto syncMmadFinish = args.ptrSymmetric + symmetricOffset;
-        symmetricOffset += SYNC_UNIT_SIZE;
-        auto syncCommFinish = args.ptrSymmetric + symmetricOffset;
+        auto gmSymmetric = args.ptrSymmetric;
+        auto syncMmadFinish = gmSymmetric + MMAD_FINISH_OFFSET;
+        auto syncCommFinish = gmSymmetric + COMM_FINISH_OFFSET;
 
         return Params(
             problemShape, args.commInterval, args.ptrA, layoutA, args.ptrB, layoutB, args.ptrC, layoutC, tagA, tagB,
@@ -290,26 +293,23 @@ public:
         }
 
         auto syncMmadFinish = reinterpret_cast<__gm__ int32_t*>(params.syncMmadFinish);
-        auto syncCommFinish = reinterpret_cast<__gm__ int32_t*>(params.syncCommFinish);
 
         // 选择唯一的 aicore，对当前 rank 的信号地址进行初始化
         bool isRootCore = (AscendC::GetBlockIdx() == 0);
         auto rankIdx = params.problemShape.rankIdx();
+        PeerProgress progress(params.syncCommFinish, rankIdx);
         if (isRootCore) {
             aclshmemx_signal_op(syncMmadFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
-            aclshmemx_signal_op(syncCommFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
+            progress.Reset(rankSize);
         }
         aclshmemx_barrier_all_vec();
 
-        uint32_t receiveAccum = 0;
         auto commLoops = scheduler.GetCommLoops();
         blockRemoteCopy.InitBlockLoop();
         for (uint32_t commIdx = 0; commIdx < commLoops; ++commIdx) {
             uint32_t stageIdx = commIdx % WORKSPACE_STAGES;
             auto const& gmSymmetric = gmSymmetricList[stageIdx];
 
-            // 预计本轮过后，当前 rank 将累计收到多少 token
-            receiveAccum += scheduler.GetActualReceiveAccum(commIdx);
             auto remapperSrc = scheduler.GetRemapperSrc(commIdx);
 
             // 等待上一个计算轮次所有 aicore 的计算完成
@@ -344,17 +344,23 @@ public:
                 auto dstRankIdx = blockOffset.remote();
                 // 等待目标 rank 上一次通信的计算流程完成，确保 symmetric 空闲
                 auto remoteSyncMmadFinish = static_cast<__gm__ int32_t*>(shmem_ptr(syncMmadFinish, dstRankIdx));
-                aclshmem_signal_wait_until(remoteSyncMmadFinish, ACLSHMEM_CMP_EQ, commIdx + 1);
+                aclshmem_signal_wait_until(remoteSyncMmadFinish, ACLSHMEM_CMP_GE, commIdx + 1);
                 blockRemoteCopy(gmBlockSrc, layoutBlockSrc, gmBlockDst, layoutBlockDst, actualBlockShape, dstRankIdx);
 
-                // 通知目标 rank 又有新的 tokens 通信完成了
+                // Complete this PUT before publishing its block.
                 aclshmem_fence();
-                aclshmemx_signal_op(syncCommFinish, 1, ACLSHMEM_SIGNAL_ADD, dstRankIdx);
+                progress.AddBlock(dstRankIdx);
             }
 
             // 等待当前 commIdx 下，所有写到当前 rank symmetric 上的数据都写完
             if (isRootCore) {
-                aclshmem_signal_wait_until(syncCommFinish, ACLSHMEM_CMP_EQ, receiveAccum);
+                for (uint32_t peer = 0; peer < rankSize; ++peer) {
+                    const uint32_t blocks = scheduler.GetReceiveBlocks(commIdx, peer);
+                    if (blocks != 0) {
+                        progress.ExpectBlocks(peer, blocks);
+                    }
+                }
+                progress.WaitTotal();
             }
             // 等待当前通信轮次下数据接收完成后，所有的 aic 通知 aiv 开始计算本轮的
             Catlass::Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
@@ -364,6 +370,8 @@ public:
             Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(flagAivFinishComm[stageIdx]);
         }
         blockRemoteCopy.FinalizeBlockLoop();
+        // Every reader must finish before the next invocation resets the published slots.
+        aclshmemx_barrier_all_vec();
     }
 
 private:

@@ -84,6 +84,7 @@ struct GroupedMatmulAllToAllVTlaConfig {
     using ProblemShape = DGemm::AllToAllVAllGatherProblemShape;
     using Kernel = DGemm::Kernel::GroupedMatmulAllToAllVTla<
         ProblemShape, BlockMmad, BlockComm, BlockMmadScheduler, BlockCommScheduler, WORKSPACE_STAGES>;
+    static_assert(Kernel::REQUIRED_SYMMETRIC_BYTES <= SHMEM_BUFF_BYTES, "Peer progress slots exceed symmetric buffer");
 
     using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 };

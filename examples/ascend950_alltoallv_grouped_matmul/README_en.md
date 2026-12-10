@@ -7,6 +7,12 @@
    bash scripts/build.sh
    ```
 
+   The default `remote_atomic` build updates the target rank's progress counter with a remote atomic add. For PCIe links without remote atomic add support, build `local_atomic` so each rank publishes progress locally for its peers to read. Use the same mode on all ranks.
+
+   ```bash
+   CATCCOS_ALLTOALLV_REMOTE_ATOMIC=OFF bash scripts/build.sh
+   ```
+
 2. **Run the `ascend950_alltoallv_grouped_matmul` sample program**
    Run the run script in the sample directory:
    ```bash

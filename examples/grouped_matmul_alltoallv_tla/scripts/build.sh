@@ -20,5 +20,6 @@ source $PROJECT_ROOT/examples/utils/setup.sh || {
 SOURCE_DIR=$PROJECT_ROOT
 BUILD_DIR=$PROJECT_ROOT/build
 mkdir -p $BUILD_DIR
-cmake -B $BUILD_DIR -S $SOURCE_DIR -DCATCCOS_BUILD_TESTS=OFF
+cmake -B $BUILD_DIR -S $SOURCE_DIR -DCATCCOS_BUILD_TESTS=OFF \
+    -DCATCCOS_ALLTOALLV_REMOTE_ATOMIC="${CATCCOS_ALLTOALLV_REMOTE_ATOMIC:-ON}" || exit 1
 cmake --build $BUILD_DIR --target grouped_matmul_alltoallv_tla -j

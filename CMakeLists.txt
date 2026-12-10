@@ -66,6 +66,9 @@ endif()
 set(CCEC "${_CATCCOS_BISHENG}" CACHE FILEPATH "Path to bisheng compiler" FORCE)
 message(STATUS "Using bisheng compiler: ${CCEC}")
 
+option(CATCCOS_ALLTOALLV_REMOTE_ATOMIC "Use remote atomic progress counters for grouped AllToAllV" ON)
+set(CATCCOS_ALLTOALLV_PROGRESS_DEF CATCCOS_ALLTOALLV_REMOTE_ATOMIC=$<BOOL:${CATCCOS_ALLTOALLV_REMOTE_ATOMIC}>)
+
 add_subdirectory(examples)
 
 option(CATCCOS_ENABLE_TLA_DIST_DSL "Build the CATCCOS communication TLA DSL" OFF)

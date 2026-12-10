@@ -15,6 +15,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
 
+#include "catccos/comm/tile/tile_peer_progress.hpp"
 #include "catccos/catccos.hpp"
 #include "catccos/symm_coord.hpp"
 #include "catccos/layout/dist_matrix.hpp"
@@ -26,7 +27,7 @@ using Catlass::MatrixCoord;
 
 template <
     class ProblemShape_, class BlockMmad_, class BlockComm_, class BlockMmadScheduler_, class BlockCommScheduler_,
-    uint32_t WORKSPACE_STAGES_>
+    uint32_t WORKSPACE_STAGES_, Comm::Tile::PeerProgressMode ProgressMode = Comm::Tile::DEFAULT_PEER_PROGRESS>
 class GroupedMatmulAllToAllVTla {
 public:
     using ProblemShape = ProblemShape_;
@@ -59,6 +60,13 @@ public:
     static constexpr uint32_t L1_TILE_K = tla::get<2>(L1TileShape{});
 
     using MoeConstraints = typename BlockMmadScheduler::MoeConstraints;
+
+    using PeerProgress =
+        Comm::Tile::TilePeerProgress<ProgressMode, BlockCommScheduler::MoeConstraints::RANK_SIZE_LIMIT>;
+    static constexpr uint64_t MMAD_FINISH_OFFSET = IPC_BUFF_MAX_SIZE;
+    static constexpr uint64_t COMM_FINISH_OFFSET = MMAD_FINISH_OFFSET + PeerProgress::SLOT_BYTES;
+    static constexpr uint64_t REQUIRED_SYMMETRIC_BYTES =
+        COMM_FINISH_OFFSET + uint64_t{PeerProgress::SLOT_COUNT} * PeerProgress::SLOT_BYTES;
 
     struct Params {
         ProblemShape problemShape;
@@ -140,12 +148,9 @@ public:
         auto layoutB = tla::MakeLayoutFromTag(layoutTagB);
         auto layoutC = tla::MakeLayoutFromTag(layoutTagC);
 
-        uint64_t symmetricOffset = 0;
-        auto gmSymmetric = args.ptrSymmetric + symmetricOffset;
-        symmetricOffset += IPC_BUFF_MAX_SIZE;
-        auto syncMmadFinish = args.ptrSymmetric + symmetricOffset;
-        symmetricOffset += SYNC_UNIT_SIZE;
-        auto syncCommFinish = args.ptrSymmetric + symmetricOffset;
+        auto gmSymmetric = args.ptrSymmetric;
+        auto syncMmadFinish = gmSymmetric + MMAD_FINISH_OFFSET;
+        auto syncCommFinish = gmSymmetric + COMM_FINISH_OFFSET;
 
         typename BlockComm::TileRemoteCopy::Params tileParams{args.commTileShape};
         BlockCommParams blockCommParams{args.commBlockShape, tileParams};
@@ -281,25 +286,23 @@ public:
                 ptrSymmetric + srcBlockOffset * layout::Capacity(layoutSymmetric));
         }
 
-        auto syncMmadFinish = static_cast<__gm__ int32_t*>(aclshmem_ptr(params.syncMmadFinish, srcRankIdx));
-        auto syncCommFinish = reinterpret_cast<__gm__ int32_t*>(params.syncCommFinish);
+        auto syncMmadFinish = reinterpret_cast<__gm__ int32_t*>(params.syncMmadFinish);
+        PeerProgress progress(params.syncCommFinish, rankIdx);
 
         bool isSyncCore = (subcoreIdx == 0) && (srcRankIdx == rankIdx);
         bool isCommCore = (subcoreIdx == 0) && (srcRankIdx < rankSize);
         if (isSyncCore) {
             aclshmemx_signal_op(syncMmadFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
-            aclshmemx_signal_op(syncCommFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
+            progress.Reset(rankSize);
         }
         aclshmemx_barrier_all_vec();
 
         auto commLoops = scheduler.GetCommLoops();
 
-        uint32_t receiveAccum = 0;
         for (uint32_t commIdx = 0; commIdx < commLoops; ++commIdx) {
             uint32_t stageIdx = commIdx % WORKSPACE_STAGES;
 
             scheduler.UpdateCommContext(commIdx);
-            receiveAccum += scheduler.GetActualReceiveAccum();
 
             Catlass::Arch::CrossCoreWaitFlag(flagAicFinishStore[stageIdx]);
             AscendC::SyncAll<true>();
@@ -312,7 +315,8 @@ public:
                 auto remapperDst = scheduler.GetRemapperDst();
                 auto const& gmSymmetric = gmSymmetricList[stageIdx];
 
-                aclshmem_signal_wait_until(syncMmadFinish, ACLSHMEM_CMP_EQ, commIdx + 1);
+                auto ready = static_cast<__gm__ int32_t*>(aclshmem_ptr(syncMmadFinish, srcRankIdx));
+                aclshmem_signal_wait_until(ready, ACLSHMEM_CMP_GE, commIdx + 1);
 
                 blockRemoteCopy.InitBlockLoop();
                 for (auto iter = scheduler.Begin(); !iter.End(); iter.Next()) {
@@ -339,17 +343,25 @@ public:
                 blockRemoteCopy.FinalizeBlockLoop();
 
                 aclshmem_fence();
-                aclshmemx_signal_op(syncCommFinish, 1, ACLSHMEM_SIGNAL_ADD, srcRankIdx);
+                // One AIV owns this source and publishes once per completed GET round.
+                progress.FinishRound(srcRankIdx, commIdx + 1);
             }
 
             if (isSyncCore) {
-                aclshmem_signal_wait_until(syncCommFinish, ACLSHMEM_CMP_EQ, receiveAccum);
+                for (uint32_t peer = 0; peer < rankSize; ++peer) {
+                    if (commIdx * blockPerCommInRank < scheduler.outputSplitBlock[peer]) {
+                        progress.ExpectRound(peer, commIdx + 1);
+                    }
+                }
+                progress.WaitTotal();
             }
             AscendC::SyncAll<true>();
-            if (commIdx < commLoops - WORKSPACE_STAGES) {
+            if (commIdx + WORKSPACE_STAGES < commLoops) {
                 Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(flagAivFinishComm[stageIdx]);
             }
         }
+        // Readers may still be polling this rank when its last GET completes.
+        aclshmemx_barrier_all_vec();
     }
 
 private:
