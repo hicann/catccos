@@ -58,10 +58,10 @@ def main():
     if os.environ.get("WORLD_SIZE") != "2" or "LOCAL_RANK" not in os.environ:
         raise SystemExit("launch with torchrun --standalone --nproc-per-node=2")
 
-    from test_remote_copy_mte import initialized_runtime
+    from shmem_fixture import initialized_runtime
 
     cases = (("aiv", False), ("mixed-aic-aiv", True))
-    with initialized_runtime() as runtime:
+    with initialized_runtime("mte") as runtime:
         runtime.phases.agree("SHMEM pointer cases", cases)
         for name, mixed in cases:
             if runtime.rank == 0:

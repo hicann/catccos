@@ -322,12 +322,6 @@ def _run(runtime, allocate, test):
         runtime.assert_equal(destination_root[:prefix], runtime.torch.full((prefix, test.dst_stride), SENTINEL))
 
 
-def initialized_runtime():
-    from shmem_fixture import initialized_runtime as fixture
-
-    return fixture("udma")
-
-
 @dataclass(frozen=True)
 class RunCase:
     name: str
@@ -391,7 +385,9 @@ def main():
     if int(os.environ.get("WORLD_SIZE", "1")) < 2 or "LOCAL_RANK" not in os.environ:
         parser.error("launch with torchrun --standalone --nproc-per-node=2 (or more ranks)")
 
-    with initialized_runtime() as runtime:
+    from shmem_fixture import initialized_runtime
+
+    with initialized_runtime("udma") as runtime:
         runtime.phases.agree("UDMA remote copy cases", tuple(case.name for case in cases))
         passed = 0
         for test in cases:

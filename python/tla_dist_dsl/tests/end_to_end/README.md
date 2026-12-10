@@ -205,8 +205,9 @@ at least `ceil((D - 9) / 8)`: each padded 8-row tile produces eight requests,
 and HNS polls when `head - tail + 10 >= D`. Then quiet and compare all results.
 This keeps the default case count unchanged.
 
-The MTE fixture selects the local NPU, distributes rank 0's raw UID through
-Gloo and calls `shmem.aclshmem_init_using_unique_id`. RDMA/UDMA use
+The shared [SHMEM test fixture](shmem_fixture.py) selects the local NPU and
+distributes rank 0's raw UID through Gloo. MTE calls
+`shmem.aclshmem_init_using_unique_id`. RDMA/UDMA use
 `shmem.aclshmemx_init_attr` with `OpEngineType.ROCE` or `OpEngineType.UDMA`
 and set the queue count with `shmem.aclshmemx_set_qp_num(engine, 2)`.
 See the [SHMEM Python API migration](../../README.md#host-side-shmem-api)

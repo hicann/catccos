@@ -262,15 +262,12 @@ def run(args, layout):
         for iteration in range(args.repeat):
             artifact = validate_iteration(iteration, artifact)
 
-        phases.run(
-            "report result",
-            lambda: print(
-                f"rank={rank} passed=True launches=1 input=fp8 "
-                f"tokens={layout.tokens} gmm2_lag={layout.gmm2_lag} aic_groups={workers} repeat={args.repeat}",
-                flush=True,
-            ),
-        )
-        return 0
+    print(
+        f"rank={rank} passed=True launches=1 input=fp8 "
+        f"tokens={layout.tokens} gmm2_lag={layout.gmm2_lag} aic_groups={workers} repeat={args.repeat}",
+        flush=True,
+    )
+    return 0
 
 
 def main():

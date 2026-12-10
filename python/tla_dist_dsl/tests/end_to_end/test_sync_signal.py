@@ -173,10 +173,10 @@ def main():
     options = parser.parse_args()
     if os.environ.get("WORLD_SIZE") != "2" or "LOCAL_RANK" not in os.environ:
         parser.error("launch with torchrun --standalone --nproc-per-node=2")
-    from test_remote_copy_mte import initialized_runtime
+    from shmem_fixture import initialized_runtime
 
     selected_cases = (options.case,) if options.case else cases
-    with initialized_runtime() as runtime:
+    with initialized_runtime("mte") as runtime:
         runtime.phases.agree("signal synchronization cases", selected_cases)
         for case in selected_cases:
             if case == "add/signal_wait" and not supports_peer_dma_add(runtime):
