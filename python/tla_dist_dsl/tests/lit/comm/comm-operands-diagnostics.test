@@ -18,7 +18,7 @@
 // REMOTE-COPY-DTYPE: error: 'tla_dist.get_nbi' op requires identical src/dst element types
 // REMOTE-COPY-SCRATCH-SPACE: error: 'tla_dist.get_nbi' op requires its scratch tensor in UB
 // REMOTE-COPY-SCRATCH-DTYPE: error: 'tla_dist.get_nbi' op requires identical src and UB scratch element types
-// REMOTE-COPY-ELEMENT-TYPE: error: 'tla_dist.get_nbi' op supports only bf16, f32, i32 and ui32 tensors
+// REMOTE-COPY-ELEMENT-TYPE: error: 'tla_dist.get_nbi' op unsupported remote copy element type 'i1'
 
 // BEGIN_REMOTE-COPY-ROUTE
 // !tile0 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 256>>
@@ -98,12 +98,12 @@
 // END_REMOTE-COPY-SCRATCH-DTYPE
 
 // BEGIN_REMOTE-COPY-ELEMENT-TYPE
-// !tile0 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<i64, gm, 256>>
-// !tile1 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<i64, ub, 256>>
+// !tile0 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<i1, gm, 256>>
+// !tile1 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<i1, ub, 256>>
 // module {
 //   tla.func @test(%dst: !tile0, %src: !tile0, %scratch_base: !tile0, %pe: i32) {
-//     %scratch_ptr = tla.alloc_ptr{size_bytes = 1024} -> !tla.ptr<i64, ub, 256>
-//     %scratch = tla.make_tensor_like %scratch_ptr like %scratch_base layoutTag(<RowMajor>) : !tla.ptr<i64, ub, 256>, !tile0 -> !tile1
+//     %scratch_ptr = tla.alloc_ptr{size_bytes = 1024} -> !tla.ptr<i1, ub, 256>
+//     %scratch = tla.make_tensor_like %scratch_ptr like %scratch_base layoutTag(<RowMajor>) : !tla.ptr<i1, ub, 256>, !tile0 -> !tile1
 //     "tla.vector"() ({
 //       tla_dist.get_nbi %dst, %src, %pe, %pe, %scratch {event_id = 0 : i32, transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
 //     }) : () -> ()

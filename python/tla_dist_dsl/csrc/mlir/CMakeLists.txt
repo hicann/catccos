@@ -51,6 +51,14 @@ endif()
 
 include(cmake/RdmaBackend.cmake)
 
+# Build both the MLIR dispatch and device exports from the frontend type table.
+set(rma_types "${TLA_DIST_DSL_ROOT}/catccos/tla_dist/_rma_types.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rma_types}")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${rma_types}"
+  OUTPUT_VARIABLE rma_type_entries COMMAND_ERROR_IS_FATAL ANY)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RemoteCopyTypes.inc" CONTENT "${rma_type_entries}")
+set(TLA_DIST_RMA_TYPES_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Resolve the shared AscendNPU-IR installation before adding the upstream TLA
 # project. Dependencies discovered in this parent scope are visible to both
 # the upstream `tla` subtree and the sibling TLA_DIST targets.

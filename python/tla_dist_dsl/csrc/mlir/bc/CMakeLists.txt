@@ -35,6 +35,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
       -DTILING_KEY_VAR
       -DL2_CACHE_HINT
       -Wno-ignored-attributes
+      "-I${TLA_DIST_RMA_TYPES_DIR}"
       "-I${ASCEND_HOME_PATH}/include"
       "-I${ASCEND_HOME_PATH}/compiler/tikcpp"
       "-I${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw"
@@ -67,6 +68,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
       COMMAND_EXPAND_LISTS
       DEPENDS
         "${source}"
+        "${TLA_DIST_RMA_TYPES_DIR}/RemoteCopyTypes.inc"
         "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/common.h"
         "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/dma_common.h"
         "${CATCCOS_ROOT}/include/catccos/comm/tile/tile_remote_copy.hpp"

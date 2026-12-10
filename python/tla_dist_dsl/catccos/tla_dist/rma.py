@@ -26,6 +26,7 @@ from ._comm import (
     _event_id_attr,
     _tensor_descriptor,
 )
+from ._rma_types import supports_remote_copy
 from .params import (
     MTERemoteCopyParams,
     RDMARemoteCopyParams,
@@ -96,10 +97,8 @@ def _build_nbi(
         # by communication lowering; a RowMajor tag alone is insufficient.
         if column_stride is not None and column_stride != 1:
             raise TlaLoweringError(f"{operation_name} requires {name} column stride of 1")
-    if str(src_desc.element_type) not in ("bf16", "f32", "i32", "u32", "ui32"):
-        raise TlaLoweringError(f"{operation_name} supports only bf16, f32, i32 and ui32 tensors")
-    if transport != "mte" and str(src_desc.element_type) not in ("bf16", "f32"):
-        raise TlaLoweringError(f"{operation_name}: RDMA/UDMA support only bf16 and f32 tensors")
+    if not supports_remote_copy(src_desc.element_type):
+        raise TlaLoweringError(f"{operation_name}: unsupported remote copy element type {src_desc.element_type}")
     if compact and route != ("ub", "gm"):
         raise TlaLoweringError(f"{operation_name}: compact requires UB -> GM")
     if params.atomic_mode == AtomicMode.ADD and str(src_desc.element_type) != "f32":

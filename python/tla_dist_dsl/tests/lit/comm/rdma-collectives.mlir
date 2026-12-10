@@ -21,7 +21,8 @@ module {
   }
 }
 
-// CHECK-LABEL: func.func @rdma_collectives(%[[TEAM:[a-zA-Z0-9_]+]]: i32)
+// CHECK-LABEL: func.func @rdma_collectives(
+// CHECK-SAME: %[[TEAM:[a-zA-Z0-9_]+]]: i32)
 // CHECK: call @tla_dist_rdma_sync(%[[TEAM]])
 // CHECK: call @tla_dist_rdma_sync_all()
 // CHECK: call @tla_dist_rdma_barrier(%[[TEAM]])

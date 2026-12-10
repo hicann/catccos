@@ -8,6 +8,8 @@
 
 """CATCCOS communication operations, compilation and SHMEM runtime."""
 
+from catlass.tla import Int8 as Char
+
 from . import amo, collective, direct, distributed, mem, params, rma
 from ._version import __version__
 from .compiler import compile
@@ -19,6 +21,7 @@ globals().update(_DEVICE_EXPORTS)
 
 __all__ = [  # noqa: PLE0604 - exports include device module APIs
     *_DEVICE_EXPORTS,
+    "Char",
     "__version__",
     "amo",
     "collective",

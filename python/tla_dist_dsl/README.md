@@ -29,7 +29,7 @@ a Python integer or an integer computed in the kernel, such as
   Choose one of the three `RemoteCopyParams` subclasses exported by
   `tla_dist.params`. Their `ub_workspace` and `event_id` follow the route table below.
   * `MTERemoteCopyParams(atomic_mode=NONE, compact=False, ub_workspace=None, event_id=None)`
-    supports BF16, FP32, Int32 and UInt32. For GM→GM, both directions use UB
+    supports the payload types listed below. For GM→GM, both directions use UB
     staging. For GM→UB use GET, and for UB→GM use PUT. FP32 copies into GM
     support ADD. Compact UB→GM PUT uses byte-packed rows and requires NONE.
   * `UDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None)`
@@ -99,9 +99,21 @@ a Python integer or an integer computed in the kernel, such as
   Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
   accessible PE mapping and arrange synchronization for subsequent accesses.
 
-RDMA and UDMA support BF16 and FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
+RDMA and UDMA support GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected
 SHMEM build configuration.
+
+| Ascend 950 copy payload | MTE GM→GM GET/PUT and GM↔UB | UDMA GM→GM GET/PUT | RDMA GM→GM GET/PUT |
+| --- | --- | --- | --- |
+| Float16, BFloat16, Float32, Float64 | Yes | Yes | Yes, RDMA build |
+| Char, Int8/16/32/64, UInt8/16/32/64 | Yes | Yes | Yes, RDMA build |
+| Bool, packed sub-byte, FP8 | Unsupported | Unsupported | Unsupported |
+
+Copies preserve the original bits and require matching source and destination types.
+Use `tla_dist.Char` for character bytes (an alias of `tla.Int8`). The 13 public payload names
+use 12 MLIR element types. Float64 copies preserve all 64 bits, including NaN payloads.
+Atomic ADD remains limited to non-compact FP32 MTE copies with a GM destination.
+The [typed GET/PUT tests](tests/end_to_end/README.md#typed-get-and-put) cover edge bit patterns, padded rows, guard regions and multiple QPs.
 
 RDMA/UDMA split large contiguous segments into NBI requests. RDMA requests
 contain at most `UINT32_MAX / sizeof(T)` whole elements,

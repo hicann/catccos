@@ -32,7 +32,10 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <string>
 #include <type_traits>
 #include <optional>
@@ -121,15 +124,39 @@ bool containsCommunication(func::FuncOp function)
         .wasInterrupted();
 }
 
+int64_t constant(Value value)
+{
+    llvm::APInt bits;
+    return matchPattern(value, m_ConstantInt(&bits)) ? bits.getSExtValue() : -1;
+}
+
+// MTE stages whole 32-byte UB blocks for each row, even when the last block
+// contains only a few payload bytes. Dynamic extents remain caller-managed.
+LogicalResult checkMteScratch(
+    Operation* op, const ::tla::TensorDescriptor& src, const ::tla::TensorDescriptor& dst,
+    const ::tla::TensorDescriptor& ub)
+{
+    auto capacity = ::tla::getStaticAllocationElementCount(ub.base);
+    int64_t rows = std::min(constant(src.originShape[0]), constant(dst.originShape[0]));
+    int64_t cols = std::min(constant(src.originShape[1]), constant(dst.originShape[1]));
+    int64_t row = constant(ub.coord[0]), col = constant(ub.coord[1]);
+    int64_t stride = constant(ub.stride[0]), colStride = constant(ub.stride[1]);
+    if (failed(capacity) || rows <= 0 || cols <= 0 || row < 0 || col < 0 || stride <= 0 || colStride <= 0)
+        return success();
+    if (col > *capacity / colStride || row > (*capacity - col * colStride) / stride)
+        return op->emitOpError("MTE scratch offset exceeds allocation");
+    int64_t available = *capacity - col * colStride - row * stride;
+    int64_t elementsPerBlock = 256 / ub.elementType.getIntOrFloatBitWidth();
+    if ((cols - 1) / elementsPerBlock + 1 > available / rows / elementsPerBlock)
+        return op->emitOpError("MTE scratch allocation is too small for 32-byte padded rows");
+    return success();
+}
+
 // SHMEM uses the scratch as raw storage. Pass a byte memref whose start is
 // the actual tile address, including the offset from its backing allocation.
 FailureOr<Value> buildControlBuffer(
     Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes, PatternRewriter& rewriter)
 {
-    auto constant = [](Value v) -> int64_t {
-        llvm::APInt value;
-        return matchPattern(v, m_ConstantInt(&value)) ? value.getSExtValue() : -1;
-    };
     auto capacity = ::tla::getStaticAllocationElementCount(desc.base);
     if (failed(capacity) || desc.addrspace != "ub" || desc.layoutTag != ::LayoutTag::RowMajor ||
         !desc.elementType.isIntOrFloat() || cast<::tla::PtrType>(desc.base.getType()).getAlignment() % 32 != 0)
@@ -243,13 +270,19 @@ public:
                    failure();
         if (srcDesc.elementType != dstDesc.elementType)
             return operation->emitOpError("requires identical src/dst element types"), failure();
-        auto integerType = dyn_cast<IntegerType>(srcDesc.elementType);
-        if (!srcDesc.elementType.isBF16() && !srcDesc.elementType.isF32() &&
-            (!integerType || integerType.getWidth() != 32))
-            return operation->emitOpError("supports only bf16, f32, i32 and ui32 tensors"), failure();
-        if ((transport == "rdma" || transport == "udma") && !srcDesc.elementType.isF32() &&
-            !srcDesc.elementType.isBF16())
-            return operation->emitOpError("RDMA/UDMA support only bf16 and f32 tensors"), failure();
+        std::string spelling;
+        llvm::raw_string_ostream os(spelling);
+        Type type = srcDesc.elementType;
+        if (auto integer = dyn_cast<IntegerType>(type); integer && integer.isSigned())
+            type = IntegerType::get(type.getContext(), integer.getWidth());
+        type.print(os);
+        StringRef dtype = llvm::StringSwitch<StringRef>(spelling)
+#define RMA_TYPE(mlirName, device, suffix) .Case(mlirName, #device)
+#include "RemoteCopyTypes.inc"
+#undef RMA_TYPE
+                              .Default("");
+        if (dtype.empty())
+            return operation->emitOpError("unsupported remote copy element type ") << srcDesc.elementType, failure();
         bool compact = operation->hasAttr("compact");
         if (compact && (!ubToGm || transport != "mte"))
             return operation->emitOpError("compact requires MTE UB -> GM"), failure();
@@ -276,6 +309,8 @@ public:
                 return operation->emitOpError("requires its scratch tensor in UB"), failure();
             if (transport == "mte" && ubDesc->elementType != srcDesc.elementType)
                 return operation->emitOpError("requires identical src and UB scratch element types"), failure();
+            if (transport == "mte" && failed(checkMteScratch(operation, srcDesc, dstDesc, *ubDesc)))
+                return failure();
         } else if (ubTile || eventId) {
             return operation->emitOpError("this route does not accept ub_tensor or event_id"), failure();
         }
@@ -285,18 +320,14 @@ public:
         std::string route = gmToGm ? "gm_row_major_to_gm_row_major" :
                             gmToUb ? "gm_row_major_to_ub_row_major" :
                                      "ub_row_major_to_gm_row_major";
-        std::string dtype = srcDesc.elementType.isBF16() ? "bfloat16_t" :
-                            srcDesc.elementType.isF32()  ? "float" :
-                            integerType.isUnsigned()     ? "uint32_t" :
-                                                           "int32_t";
-        std::string calleeName = "shmem_remote_" + direction.str() + "_" + route + "_" + dtype;
+        std::string calleeName = "shmem_remote_" + direction.str() + "_" + route + "_" + dtype.str();
         if (compact)
             calleeName += "_compact";
 
         if (transport != "mte") {
             calleeName = "shmem_" + transport.str() + "_" + direction.str();
-            if (srcDesc.elementType.isBF16())
-                calleeName += "_" + dtype;
+            if (!srcDesc.elementType.isF32())
+                calleeName += "_" + dtype.str();
         }
 
         auto buildRuntimeMemref = [&](const ::tla::TensorDescriptor& descriptor) -> FailureOr<Value> {

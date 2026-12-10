@@ -6,6 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+// RUN: %python %S/Inputs/check_copy_types.py %tla_dist_compile %rdma_backend
 // RUN: sed 's/f32/bf16/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
 // RUN: sed 's/f32/bf16/g; s/, atomic_add//g; s/{transport = "mte"} : !gm, !ub/{transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16-COMPACT
 // RUN: sed 's/f32/i32/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=SIGNED
@@ -14,6 +15,8 @@
 // RUN: sed 's/transport = "mte"/transport = "mte", compact/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=BAD-ROUTE
 // RUN: sed 's/f32/i32/g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=BAD-ATOMIC
 
+// RUN: sed 's/ptr<f32/ptr<ui64/g; s/, atomic_add//g' %S/remote-copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY
+// CAPACITY: MTE scratch allocation is too small for 32-byte padded rows
 // BF16: call @shmem_remote_get_gm_row_major_to_gm_row_major_bfloat16_t(
 // BF16: call @shmem_remote_put_gm_row_major_to_gm_row_major_bfloat16_t(
 // BF16: call @shmem_remote_get_gm_row_major_to_ub_row_major_bfloat16_t(

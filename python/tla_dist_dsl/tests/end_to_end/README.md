@@ -1,7 +1,7 @@
 # Communication API end-to-end tests
 
 These tests compile CATCCOS DSL kernels, launch them on NPUs in Ascend 950PR&950DT products,
-and compare every rank's FP32/BF16 output with an exact CPU reference. No compiler,
+and compare every rank's output with an exact CPU reference. No compiler,
 device operation or SHMEM call is mocked.
 
 `test_remote_copy_mte.py`, `test_remote_copy_udma.py`, and
@@ -94,6 +94,33 @@ timeout --signal=TERM --kill-after=30s 180s \
 torchrun --standalone --nproc-per-node=2 \
   tests/end_to_end/test_shmem_ptr.py
 ```
+
+## Typed GET and PUT
+
+From `python/tla_dist_dsl`, use the same environment and device selection as the
+transport tests above. Each run compares Char, FP16, BF16, FP32, FP64 and all eight signed and unsigned integer
+types against the host reference, including unchanged source and guard regions.
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/typed_remote_copy.py --transport mte
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/typed_remote_copy.py --transport udma
+```
+
+For RDMA, select RDMA-capable devices and a matching RDMA-enabled SDK. For a
+two-host run, execute this on both hosts with the same `MASTER_ADDR` and
+`MASTER_PORT`, and `NODE_RANK` set to 0 and 1, respectively.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=1 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/end_to_end/typed_remote_copy.py --transport rdma
+```
+
+Each transport runs 26 cases (13 payload names × GET/PUT). RDMA and UDMA
+exercise QP0 and QP1 within each case. Cross-host RDMA data validation
+requires devices with a configured RDMA link.
 
 ## Remote copy coverage and backend requirements
 

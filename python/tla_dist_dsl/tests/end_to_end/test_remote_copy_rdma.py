@@ -377,8 +377,8 @@ class Runtime:
     def allocations(self):
         tensors = []
 
-        def allocate(shape):
-            tensor = self.shmem.symmetric_tensor(shape, self.torch.float32)
+        def allocate(shape, dtype=None):
+            tensor = self.shmem.symmetric_tensor(shape, dtype or self.torch.float32)
             tensors.append(tensor)
             return tensor
 

@@ -147,6 +147,9 @@ CATLASS_DEVICE void shmemRemotePutUbToGm(
     }
 }
 
+// Preserve the full FP64 payload without requiring device floating-point arithmetic.
+using float64_bits_t = uint64_t;
+
 extern "C" {
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
@@ -162,17 +165,6 @@ extern "C" {
             src, dst, ub, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), TENSOR_DESC_12(ub), pe, copyEventId);            \
     }
 
-REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, float)
-REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, float)
-REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, bfloat16_t)
-REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, bfloat16_t)
-REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, int32_t)
-REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, int32_t)
-REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, uint32_t)
-REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, uint32_t)
-
-#undef REGISTER_SHMEM_REMOTE_COPY
-
 #define REGISTER_NETWORK_COPY(Name, Type, Get, Rdma)                                                                \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
@@ -183,19 +175,13 @@ REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, uint32_t)
             pe, qpIdx, event);                                                                                      \
     }
 
-REGISTER_NETWORK_COPY(shmem_udma_get, float, true, false)
-REGISTER_NETWORK_COPY(shmem_udma_put, float, false, false)
-REGISTER_NETWORK_COPY(shmem_udma_get_bfloat16_t, bfloat16_t, true, false)
-REGISTER_NETWORK_COPY(shmem_udma_put_bfloat16_t, bfloat16_t, false, false)
-
 #if TLA_DIST_ENABLE_RDMA
-REGISTER_NETWORK_COPY(shmem_rdma_get, float, true, true)
-REGISTER_NETWORK_COPY(shmem_rdma_put, float, false, true)
-REGISTER_NETWORK_COPY(shmem_rdma_get_bfloat16_t, bfloat16_t, true, true)
-REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
+#define REGISTER_RDMA_COPIES(Type, Suffix)                          \
+    REGISTER_NETWORK_COPY(shmem_rdma_get##Suffix, Type, true, true) \
+    REGISTER_NETWORK_COPY(shmem_rdma_put##Suffix, Type, false, true)
+#else
+#define REGISTER_RDMA_COPIES(Type, Suffix)
 #endif
-
-#undef REGISTER_NETWORK_COPY
 
 #define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \
@@ -218,10 +204,18 @@ REGISTER_NETWORK_COPY(shmem_rdma_put_bfloat16_t, bfloat16_t, false, true)
         shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                        \
     }
 
-REGISTER_SHMEM_DIRECT_COPY(float)
-REGISTER_SHMEM_DIRECT_COPY(bfloat16_t)
-REGISTER_SHMEM_DIRECT_COPY(int32_t)
-REGISTER_SHMEM_DIRECT_COPY(uint32_t)
+#define RMA_TYPE(mlirName, T, suffix)                              \
+    REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, T)                   \
+    REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, T)                   \
+    REGISTER_SHMEM_DIRECT_COPY(T)                                  \
+    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false)  \
+    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false) \
+    REGISTER_RDMA_COPIES(T, suffix)
+#include "RemoteCopyTypes.inc"
+#undef RMA_TYPE
+#undef REGISTER_SHMEM_REMOTE_COPY
+#undef REGISTER_NETWORK_COPY
+#undef REGISTER_RDMA_COPIES
 #undef REGISTER_SHMEM_DIRECT_COPY
 
 #endif

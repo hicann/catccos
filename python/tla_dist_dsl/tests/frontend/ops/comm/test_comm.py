@@ -286,10 +286,50 @@ def test_invalid_operands_are_rejected(kwargs, message):
         assert _ir(**kwargs)
 
 
-@pytest.mark.parametrize("dtype", [tla.Float16, tla.Int8, tla.Int16])
-def test_unsupported_data_types_are_rejected(dtype):
-    with pytest.raises(TlaLoweringError, match="only bf16, f32, i32 and ui32"):
-        assert _ir(mode="get", src=_tensor(dtype), dst=_tensor(dtype), scratch_dtype=dtype)
+@pytest.mark.parametrize("mode", ["get", "put"])
+@pytest.mark.parametrize("transport", ["mte", "udma", "rdma"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        tla.Float16,
+        tla.BFloat16,
+        tla.Float32,
+        tla.Float64,
+        tla_dist.Char,
+        tla.Int8,
+        tla.Int16,
+        tla.Int32,
+        tla.Int64,
+        tla.UInt8,
+        tla.UInt16,
+        tla.UInt32,
+        tla.UInt64,
+    ],
+)
+def test_remote_copy_data_types(dtype, transport, mode):
+    params_type = _NETWORK_PARAMS.get(transport, tla_dist.params.MTERemoteCopyParams)
+    line = _copy_line(
+        _ir(mode=mode, params_type=params_type, src=_tensor(dtype), dst=_tensor(dtype), scratch_dtype=dtype)
+    )
+    assert line.lstrip().startswith(f"tla_dist.{mode}_nbi ")
+
+
+@pytest.mark.parametrize("signed,unsigned", [(tla.Int8, tla.UInt8), (tla.Int64, tla.UInt64)])
+def test_remote_copy_requires_identical_signedness(signed, unsigned):
+    with pytest.raises(TlaLoweringError, match="identical src/dst dtypes"):
+        _ir(mode="put", src=_tensor(signed), dst=_tensor(unsigned))
+
+
+@pytest.mark.parametrize("transport", ["mte", "rdma", "udma"])
+@pytest.mark.parametrize("dtype", [tla.Bool, tla.Float8E4M3FN])
+def test_unsupported_data_types_are_rejected(dtype, transport):
+    with pytest.raises(TlaLoweringError, match="unsupported remote copy element type"):
+        assert _ir(
+            params_type=_NETWORK_PARAMS.get(transport, tla_dist.params.MTERemoteCopyParams),
+            src=_tensor(dtype),
+            dst=_tensor(dtype),
+            scratch_dtype=dtype,
+        )
 
 
 @pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Int32, tla.UInt32])
@@ -347,7 +387,22 @@ def test_compact_rejects_other_routes():
     assert error.match("compact requires UB -> GM")
 
 
-@pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Int32])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        tla.Float16,
+        tla.BFloat16,
+        tla.Float64,
+        tla.Int8,
+        tla.UInt8,
+        tla.Int16,
+        tla.UInt16,
+        tla.Int32,
+        tla.UInt32,
+        tla.Int64,
+        tla.UInt64,
+    ],
+)
 def test_non_fp32_atomic_add_is_not_enabled_by_copy_extension(dtype):
     error = pytest.raises(
         TlaLoweringError,
