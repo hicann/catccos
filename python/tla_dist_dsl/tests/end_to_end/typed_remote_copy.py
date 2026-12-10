@@ -103,9 +103,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", required=True, choices=("mte", "udma", "rdma"))
     args = parser.parse_args()
-    from shmem_fixture import initialized_runtime
-
-    with initialized_runtime(args.transport) as runtime:
+    if args.transport == "mte":
+        from test_remote_copy_mte import initialized_runtime
+    elif args.transport == "rdma":
+        from test_remote_copy_rdma import initialized_runtime
+    else:
+        from test_remote_copy_udma import initialized_runtime
+    with initialized_runtime() as runtime:
         if runtime.world_size < 2:
             raise ValueError("typed_remote_copy requires at least two ranks")
         types = ["Float16", "BFloat16", "Float32", "Float64", "Char"]

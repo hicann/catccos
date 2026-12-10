@@ -35,9 +35,9 @@ def main():
     if os.environ.get("WORLD_SIZE") != "4" or "LOCAL_RANK" not in os.environ:
         raise SystemExit("launch with torchrun --standalone --nproc-per-node=4")
     import shmem
-    from shmem_fixture import initialized_runtime
+    from test_remote_copy_mte import initialized_runtime
 
-    with initialized_runtime("mte") as runtime:
+    with initialized_runtime() as runtime:
         torch, rank = runtime.torch, runtime.rank
         team = shmem.team_split_strided(shmem.ACLSHMEM_TEAM_WORLD, 1, 2, 2)
         try:

@@ -29,11 +29,9 @@ def test_python_sources_parse() -> None:
 
 def test_example_preserves_torch_owned_acl_lifecycle() -> None:
     source = _text("examples/fusion_ops/matmul_reduce_scatter.py")
-    run_source = source[source.index("def run(") : source.index("def _argument_parser")]
-    assert "tla.initialize(" not in run_source
-    assert "tla.finalize(" not in run_source
-    assert run_source.index("shmem.aclshmem_free_tensor") < run_source.index("shmem.aclshmem_finalize")
-    assert "with cleanup_after(dist.destroy_process_group), cleanup_after(cleanup):" in run_source
+    cleanup = source[source.index("    finally:", source.index("def run(")) :]
+    assert "\n        tla.initialize(" not in source
+    assert cleanup.index("shmem.aclshmem_finalize()") < cleanup.index("dist.destroy_process_group()")
 
 
 def test_top_level_build_is_opt_in() -> None:

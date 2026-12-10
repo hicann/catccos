@@ -205,13 +205,10 @@ at least `ceil((D - 9) / 8)`: each padded 8-row tile produces eight requests,
 and HNS polls when `head - tail + 10 >= D`. Then quiet and compare all results.
 This keeps the default case count unchanged.
 
-The shared [SHMEM test fixture](shmem_fixture.py) selects the local NPU and
-distributes rank 0's raw UID through Gloo. MTE calls
-`shmem.aclshmem_init_using_unique_id`. RDMA/UDMA use
-`shmem.aclshmemx_init_attr` with `OpEngineType.ROCE` or `OpEngineType.UDMA`
-and set the queue count with `shmem.aclshmemx_set_qp_num(engine, 2)`.
-See the [SHMEM Python API migration](../../README.md#host-side-shmem-api)
-for initialization and tensor ownership. The `multi-qp/` cases
+RDMA/UDMA tests use `shmem.aclshmemx_init_attr` with the ROCE or UDMA engine
+and configure two queues with `shmem.aclshmemx_set_qp_num(engine, 2)`.
+See the [SHMEM Python API guide](../../README.md#host-side-shmem-api).
+The `multi-qp/` cases
 run two AIVs against the same PE, using sub-block indices 0 and 1 as their
 QPs and checking both destination tiles. These cover GET and PUT with separate queue indices.
 Submission and quiet share the same transport-specific parameters. Other cases use QP 0.

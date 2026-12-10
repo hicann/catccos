@@ -13,11 +13,16 @@
 
 import argparse
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Bootstrap pinned Catlass before importing it.
 from catccos import tla_dist  # isort: skip
-from catlass import tla
+from catlass import bc_compile, tla
 
 # (rows, columns, source row stride, destination row stride, dynamic ABI)
 GEOMETRIES = {
@@ -274,8 +279,6 @@ def _run(runtime, allocate, test):
     try:
         source_root = allocate((total_rows + prefix, test.src_stride))
         destination_root = allocate((total_rows + prefix, test.dst_stride))
-        if test.kernel is get_then_put:
-            temporary = allocate((total_rows, test.dst_stride))
         source_root.fill_(SENTINEL)
         destination_root.fill_(SENTINEL)
         source, destination = source_root[prefix:], destination_root[prefix:]
@@ -286,6 +289,7 @@ def _run(runtime, allocate, test):
             observed = runtime.torch.full_like(destination, SENTINEL)
             args.append(_tensor(observed, test.dynamic))
         elif test.kernel is get_then_put:
+            temporary = allocate((total_rows, test.dst_stride))
             temporary.fill_(SENTINEL)
             args.append(_tensor(temporary, test.dynamic))
         args.append(tla.Int32(pe))
@@ -320,6 +324,143 @@ def _run(runtime, allocate, test):
     runtime.assert_equal(source_root, expected_source)
     if prefix:
         runtime.assert_equal(destination_root[:prefix], runtime.torch.full((prefix, test.dst_stride), SENTINEL))
+
+
+class Runtime:
+    def __init__(self, torch):
+        self.torch = torch
+        self.dist = torch.distributed
+        self.shmem = None
+        self.rank = self.dist.get_rank()
+        self.world_size = self.dist.get_world_size()
+
+    def check_errors(self, error):
+        errors = [None] * self.world_size
+        self.dist.all_gather_object(errors, error)
+        failures = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message is not None]
+        if failures:
+            raise RuntimeError("\n".join(failures))
+
+    def compile(self, kernel, *args):
+        artifact, error = None, None
+        try:
+            artifact = tla_dist.compile(kernel, *args)
+        except Exception as exc:
+            error = f"compilation failed: {type(exc).__name__}: {exc}"
+        self.check_errors(error)
+        return artifact
+
+    def launch(self, artifact, *args):
+        error = None
+        try:
+            self.torch.npu.synchronize()
+        except Exception as exc:
+            error = f"input synchronization failed: {type(exc).__name__}: {exc}"
+        self.check_errors(error)
+        self.shmem.aclshmem_barrier_all()
+        error = None
+        try:
+            artifact(*args, block_num=1)
+            self.torch.npu.synchronize()
+        except Exception as exc:
+            error = f"kernel execution failed: {type(exc).__name__}: {exc}"
+        self.check_errors(error)
+
+    def assert_equal(self, actual, expected):
+        error = None
+        try:
+            self.torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        except Exception as exc:
+            error = f"result comparison failed: {type(exc).__name__}: {exc}"
+        self.check_errors(error)
+
+    @contextmanager
+    def allocations(self):
+        tensors = []
+
+        def allocate(shape, dtype=None):
+            tensor = self.shmem.aclshmem_create_tensor(
+                shape, dtype=dtype or self.torch.float32, device_id=self.device_id
+            )
+            tensors.append(tensor)
+            return tensor
+
+        try:
+            yield allocate
+        finally:
+            # All kernels and comparisons finish before any rank frees memory.
+            self.torch.npu.synchronize()
+            self.dist.barrier()
+            for tensor in reversed(tensors):
+                self.shmem.aclshmem_free_tensor(tensor)
+
+
+@contextmanager
+def initialized_runtime():
+    import torch
+
+    torch.distributed.init_process_group(backend="gloo", timeout=timedelta(seconds=180))
+    try:
+        template_cache = bc_compile._resolve_cache_dir()
+        with (
+            TemporaryDirectory(prefix="udma-e2e-") as cache_dir,
+            patch.dict(os.environ, CATLASS_DSL_CACHE_DIR=cache_dir),
+        ):
+            (Path(cache_dir) / "bc").symlink_to(template_cache, target_is_directory=True)
+            runtime = Runtime(torch)
+            shmem_initialized = False
+            error = None
+            try:
+                try:
+                    import torch_npu  # noqa: F401 - register the NPU backend
+
+                    local_rank = int(os.environ["LOCAL_RANK"])
+                    torch.npu.set_device(local_rank)
+                    device_name = torch.npu.get_device_name(local_rank)
+                    if "950" not in device_name:
+                        raise RuntimeError(f"communication kernels require Ascend 950, got {device_name}")
+                    import shmem
+
+                    status = shmem.set_conf_store_tls(False, "")
+                    if status != 0:
+                        raise RuntimeError(f"set_conf_store_tls failed with status {status}")
+                    uid = [shmem.aclshmem_get_unique_id() if runtime.rank == 0 else None]
+                except Exception as exc:
+                    error = f"setup failed: {type(exc).__name__}: {exc}"
+                runtime.check_errors(error)
+                runtime.dist.broadcast_object_list(uid, src=0)
+                error = None
+                try:
+                    native_uid = shmem.UniqueId.from_bytes(uid[0])
+                    attr = shmem.InitAttr()
+                    status = shmem.aclshmemx_set_attr_uniqueid_args(
+                        runtime.rank, runtime.world_size, 64 * 1024 * 1024, native_uid, attr
+                    )
+                    if status != 0:
+                        raise RuntimeError(f"aclshmemx_set_attr_uniqueid_args failed with status {status}")
+                    engine = shmem.OpEngineType.UDMA
+                    status = shmem.aclshmemx_set_qp_num(engine, 2)
+                    if status != 0:
+                        raise RuntimeError(f"aclshmemx_set_qp_num failed with status {status}")
+                    attr.option_attr.data_op_engine_type = engine
+                    status = shmem.aclshmemx_init_attr(shmem.InitMode.UNIQUEID, attr)
+                    if status != 0:
+                        raise RuntimeError(f"aclshmemx_init_attr failed with status {status}")
+                except Exception as exc:
+                    error = f"SHMEM initialization failed: {type(exc).__name__}: {exc}"
+                runtime.check_errors(error)
+                shmem_initialized = True
+                runtime.shmem = shmem
+                runtime.device_id = local_rank
+                yield runtime
+            finally:
+                if shmem_initialized:
+                    torch.npu.synchronize()
+                    status = shmem.aclshmem_finalize()
+                    if status != 0:
+                        raise RuntimeError(f"aclshmem_finalize failed with status {status}")
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 @dataclass(frozen=True)
@@ -385,10 +526,7 @@ def main():
     if int(os.environ.get("WORLD_SIZE", "1")) < 2 or "LOCAL_RANK" not in os.environ:
         parser.error("launch with torchrun --standalone --nproc-per-node=2 (or more ranks)")
 
-    from shmem_fixture import initialized_runtime
-
-    with initialized_runtime("udma") as runtime:
-        runtime.phases.agree("UDMA remote copy cases", tuple(case.name for case in cases))
+    with initialized_runtime() as runtime:
         passed = 0
         for test in cases:
             if runtime.rank == 0:

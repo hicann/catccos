@@ -11,16 +11,9 @@
 import argparse
 import os
 from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from examples.common._rank_phases import (
-    RankPhases,
-    cleanup_after,
-    tensor_spec,
-    validate_uid,
-)
 from examples.mega_moe import mega_moe as example
 from examples.mega_moe.constants import FLOAT32_MAX
 from examples.mega_moe.layouts import FusedLayout
@@ -45,176 +38,139 @@ def _compile(cache_dir, force_recompile, *kernel_args):
 def run(args, layout):
     import torch
     import torch.distributed as dist
+    import torch_npu  # noqa: F401
+
+    # 功能回归保留 BF16 诊断输出；benchmark 默认关闭诊断输出。
+    layout = replace(layout, debug_intermediates=True)
 
     rank, world = int(os.environ.get("RANK", "0")), layout.dispatch.world
     device = int(os.environ.get("LOCAL_RANK", str(args.device)))
-    grouped = world > 1
-    if grouped:
-        dist.init_process_group("gloo", timeout=timedelta(seconds=300))
-    phases = RankPhases(dist if grouped else None, world)
-    initialized = False
+    torch.npu.set_device(device)
+    available = int(torch.npu.get_device_properties(device).cube_core_num)
+    workers = available if args.block_num == -1 else args.block_num
+    if not 1 <= workers <= available:
+        raise ValueError(f"block-num must be 1..{available} or -1")
+    if args.m_groups_per_wave is None:
+        budget = upstream.schedule.default_m_groups_per_wave(
+            layout.dispatch.hidden, layout.intermediate, workers, layout.tokens
+        )
+        layout = replace(layout, m_groups_per_wave=budget)
+    layout = replace(layout, aiv_jobs=workers * 2)
+    shmem_initialized, grouped = False, False
     symmetric = {}
-
-    def prepare_device():
-        import torch_npu  # noqa: F401
-
-        torch.npu.set_device(device)
-        available = int(torch.npu.get_device_properties(device).cube_core_num)
-        workers = available if args.block_num == -1 else args.block_num
-        if not 1 <= workers <= available:
-            raise ValueError(f"block-num must be 1..{available} or -1")
-        if args.heap_size <= 0:
-            raise ValueError("heap size must be positive")
-        # 功能回归保留 BF16 诊断输出；benchmark 默认关闭诊断输出。
-        device_layout = replace(layout, aiv_jobs=workers * 2, debug_intermediates=True)
-        if args.m_groups_per_wave is None:
-            budget = upstream.schedule.default_m_groups_per_wave(
-                layout.dispatch.hidden, layout.intermediate, workers, layout.tokens
+    try:
+        if world > 1:
+            dist.init_process_group("gloo")
+            grouped = True
+            configs = [None] * world
+            dist.all_gather_object(
+                configs,
+                (layout, workers, args.repeat, args.seed, args.pattern, args.epoch),
             )
-            device_layout = replace(device_layout, m_groups_per_wave=budget)
+            if any(config != configs[0] for config in configs):
+                raise ValueError("all ranks must use the same configuration")
         import shmem
 
-        return shmem, device_layout, workers
-
-    def cleanup():
-        if initialized and phases.usable:
-            phases.run("device completion before free", torch.npu.synchronize, uncertain_on_error=True)
-            for tensor in reversed(symmetric.values()):
-                phases.run(
-                    "aclshmem_free_tensor",
-                    shmem.aclshmem_free_tensor,
-                    tensor,
-                    uncertain_on_error=True,
-                )
-            phases.status("aclshmem_finalize", shmem.aclshmem_finalize, uncertain_on_error=True)
-
-    def destroy_group():
+        if not 0 <= rank < world or args.heap_size <= 0:
+            raise ValueError("SHMEM requires a rank in [0, world_size) and a positive heap_size")
+        status = shmem.set_conf_store_tls(False, "")
+        if status != 0:
+            raise RuntimeError(f"set_conf_store_tls failed with status {status}")
+        uid = shmem.aclshmem_get_unique_id() if rank == 0 else None
         if grouped:
-            dist.destroy_process_group()
-
-    with cleanup_after(destroy_group), cleanup_after(cleanup):
-        shmem, layout, workers = phases.run("device and SHMEM setup", prepare_device)
-        phases.agree(
-            "launch configuration",
-            (
-                layout,
-                workers,
-                args.heap_size,
-                args.repeat,
-                args.seed,
-                args.pattern,
-                args.epoch,
-            ),
-        )
-        phases.status("set_conf_store_tls", lambda: shmem.set_conf_store_tls(False, ""))
-        uid = phases.run("aclshmem_get_unique_id", lambda: shmem.aclshmem_get_unique_id() if rank == 0 else None)
-        uid = phases.broadcast(uid)
-        phases.run("validate SHMEM unique ID", lambda: validate_uid(uid))
-        phases.status(
-            "aclshmem_init_using_unique_id",
-            lambda: shmem.aclshmem_init_using_unique_id(rank, world, args.heap_size, uid),
-            uncertain_on_error=True,
-        )
-        initialized = True
-        initial = phases.run("prepare workspace", lambda: reference.initial_workspace(layout, workers, args.epoch))
-
+            objects = [uid]
+            dist.broadcast_object_list(objects, src=0)
+            uid = objects[0]
+        status = shmem.aclshmem_init_using_unique_id(rank, world, args.heap_size, uid)
+        if status != 0:
+            raise RuntimeError(f"aclshmem_init_using_unique_id failed with status {status}")
+        shmem_initialized = True
+        initial = reference.initial_workspace(layout, workers, args.epoch)
         # 所有 rank 使用相同顺序、shape 和 dtype 分配五个对称窗口。
-        def allocate_symmetric(name):
-            def preflight():
-                tensor = initial[name]
-                return tensor_spec(torch, tuple(tensor.shape), tensor.dtype)
-
-            spec = phases.run(f"{name} workspace preflight", preflight)
-            phases.agree(f"{name} symmetric allocation", spec)
-
-            def allocate():
-                symmetric[name] = shmem.aclshmem_create_tensor(spec[0], dtype=initial[name].dtype, device_id=device)
-
-            phases.run("aclshmem_create_tensor", allocate, uncertain_on_error=True)
-
         for name in ("packed", "routes", "counts", "expanded", "rank_sync"):
-            allocate_symmetric(name)
-
-        def validate_iteration(iteration, artifact):
+            symmetric[name] = shmem.aclshmem_create_tensor(
+                tuple(initial[name].shape), dtype=initial[name].dtype, device_id=device
+            )
+        artifact = None
+        for iteration in range(args.repeat):
             epoch = 0x80 | ((args.epoch - 0x80 + 2 * iteration) & 127)
-
-            def prepare_inputs():
-                inputs = reference.make_inputs(layout, iteration, args.seed, args.pattern)
-                raw = {
-                    name: inputs[name][rank]
-                    for name in (
-                        "x_bytes",
-                        "scale_bytes",
-                        "topk_ids",
-                        "weight2",
-                        "weight_scales2",
-                        "topk_weights",
-                    )
-                }
-                raw["topk_ids"] = raw["topk_ids"].reshape(1, -1)
-                w1, s1 = prepare_gmm1_weights(inputs["weights"][rank], inputs["weight_scales"][rank], layout)
-                raw.update(weights=w1, weight_scales=s1)
-                npu = {}
-                for name, value in {**initial, **raw}.items():
-                    if name in symmetric:
-                        npu[name] = symmetric[name]
-                        if iteration == 0 or name not in ("rank_sync", "counts"):
-                            npu[name].copy_(value)
-                    else:
-                        npu[name] = value.to("npu")
-                npu["count_ready"].fill_(17)
-                npu["gmm1_ready"][:workers].fill_(17)
+            inputs = reference.make_inputs(layout, iteration, args.seed, args.pattern)
+            raw = {
+                name: inputs[name][rank]
                 for name in (
-                    "dispatch_ready",
-                    "activation_ready",
-                    "quant_ready",
-                    "gmm2_ready",
-                ):
-                    npu[name][
-                        : layout.dispatch.experts_per_rank,
-                        : layout.dispatch.ready_tiles * layout.dispatch.ready_words,
-                    ].fill_(17)
-                if layout.dispatch.max_output < world * layout.tokens * min(
-                    layout.dispatch.topk, layout.dispatch.experts_per_rank
-                ):
-                    npu["expanded"][: layout.tokens * layout.dispatch.topk].fill_(17)
-                views = [
-                    upstream._to_tla(npu[name].view(torch.int32) if name == "packed" else npu[name])
-                    for name in example.TENSOR_NAMES
-                ]
-                return inputs, raw, w1, s1, npu, views
-
-            inputs, raw, w1, s1, npu, views = phases.run("prepare inputs", prepare_inputs)
+                    "x_bytes",
+                    "scale_bytes",
+                    "topk_ids",
+                    "weight2",
+                    "weight_scales2",
+                    "topk_weights",
+                )
+            }
+            raw["topk_ids"] = raw["topk_ids"].reshape(1, -1)
+            w1, s1 = prepare_gmm1_weights(inputs["weights"][rank], inputs["weight_scales"][rank], layout)
+            raw.update(weights=w1, weight_scales=s1)
+            npu = {}
+            for name, value in {**initial, **raw}.items():
+                if name in symmetric:
+                    npu[name] = symmetric[name]
+                    if iteration == 0 or name not in ("rank_sync", "counts"):
+                        npu[name].copy_(value)
+                else:
+                    npu[name] = value.to("npu")
+            npu["count_ready"].fill_(17)
+            npu["gmm1_ready"][:workers].fill_(17)
+            for name in (
+                "dispatch_ready",
+                "activation_ready",
+                "quant_ready",
+                "gmm2_ready",
+            ):
+                npu[name][
+                    : layout.dispatch.experts_per_rank,
+                    : layout.dispatch.ready_tiles * layout.dispatch.ready_words,
+                ].fill_(17)
+            if layout.dispatch.max_output < world * layout.tokens * min(
+                layout.dispatch.topk, layout.dispatch.experts_per_rank
+            ):
+                npu["expanded"][: layout.tokens * layout.dispatch.topk].fill_(17)
+            views = [
+                upstream._to_tla(npu[name].view(torch.int32) if name == "packed" else npu[name])
+                for name in example.TENSOR_NAMES
+            ]
             if artifact is None:
-                artifact = phases.run(
-                    "compilation",
-                    _compile,
+                artifact = _compile(
                     Path(args.cache_dir) / f"rank_{rank}",
                     args.force_recompile,
                     *views,
                     upstream.tla.Int32(rank),
                     layout,
                 )
-            phases.run("input synchronization", torch.npu.synchronize, uncertain_on_error=True)
-
-            phases.run(
-                "kernel submission",
-                lambda: artifact(*views, upstream.tla.Int32(rank), layout, block_num=workers),
-                uncertain_on_error=True,
+            torch.npu.synchronize()
+            if grouped:
+                dist.barrier()
+            artifact(
+                *views,
+                upstream.tla.Int32(rank),
+                layout,
+                block_num=workers,
             )
-            phases.run("kernel completion", torch.npu.synchronize, uncertain_on_error=True)
-            actual = phases.run("copy outputs to host", lambda: {name: value.cpu() for name, value in npu.items()})
+            torch.npu.synchronize()
+            actual = {name: value.cpu() for name, value in npu.items()}
             # 这些汇总都在唯一一次设备 launch 之后，仅用于结果验证与安全复用窗口。
-            all_actual = phases.gather("gather outputs", actual)
-
-            def check_outputs():
-                first_inputs = {
-                    "x_bytes": raw["x_bytes"],
-                    "scale_bytes": raw["scale_bytes"],
-                    "weights": w1,
-                    "weight_scales": s1,
-                    "topk_ids": raw["topk_ids"],
-                }
+            all_actual = [None] * world
+            if grouped:
+                dist.all_gather_object(all_actual, actual)
+            else:
+                all_actual[0] = actual
+            first_inputs = {
+                "x_bytes": raw["x_bytes"],
+                "scale_bytes": raw["scale_bytes"],
+                "weights": w1,
+                "weight_scales": s1,
+                "topk_ids": raw["topk_ids"],
+            }
+            errors = []
+            try:
                 gold = reference.reference_all(inputs, layout, workers, epoch)[rank]
                 upstream._check_outputs(actual, gold, first_inputs, layout)
                 expected_output = gold["output"][: layout.tokens]
@@ -254,20 +210,36 @@ def run(args, layout):
                 if not torch.equal(actual["expanded"], expected):
                     raise AssertionError("Combine PUT mismatch")
                 reference.check_end_to_end_output(actual["output"][: layout.tokens], expected_output)
-
-            phases.run(f"result comparison iteration {iteration}", check_outputs)
-            return artifact
-
-        artifact = None
-        for iteration in range(args.repeat):
-            artifact = validate_iteration(iteration, artifact)
-
-    print(
-        f"rank={rank} passed=True launches=1 input=fp8 "
-        f"tokens={layout.tokens} gmm2_lag={layout.gmm2_lag} aic_groups={workers} repeat={args.repeat}",
-        flush=True,
-    )
-    return 0
+            except (AssertionError, RuntimeError) as error:
+                errors.append(f"rank={rank} iteration={iteration}: {error}")
+            if grouped:
+                failures = [None] * world
+                dist.all_gather_object(failures, errors)
+                errors = []
+                for rank_errors in failures:
+                    errors.extend(rank_errors)
+            if errors:
+                raise AssertionError("; ".join(errors))
+        print(
+            f"rank={rank} passed=True launches=1 input=fp8 "
+            f"tokens={layout.tokens} gmm2_lag={layout.gmm2_lag} aic_groups={workers} repeat={args.repeat}",
+            flush=True,
+        )
+        if grouped:
+            dist.barrier()
+        return 0
+    finally:
+        try:
+            if shmem_initialized:
+                torch.npu.synchronize()
+                for tensor in reversed(symmetric.values()):
+                    shmem.aclshmem_free_tensor(tensor)
+                status = shmem.aclshmem_finalize()
+                if status != 0:
+                    raise RuntimeError(f"aclshmem_finalize failed with status {status}")
+        finally:
+            if grouped:
+                dist.destroy_process_group()
 
 
 def main():
