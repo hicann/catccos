@@ -56,7 +56,8 @@ def run(args, layout):
         )
         layout = replace(layout, m_groups_per_wave=budget)
     layout = replace(layout, aiv_jobs=workers * 2)
-    runtime, grouped = None, False
+    shmem_initialized, grouped = False, False
+    symmetric = {}
     try:
         if world > 1:
             dist.init_process_group("gloo")
@@ -68,19 +69,28 @@ def run(args, layout):
             )
             if any(config != configs[0] for config in configs):
                 raise ValueError("all ranks must use the same configuration")
-        upstream.tla_dist.distributed.configure_store_tls(False, "")
-        uid = upstream.tla_dist.distributed.get_unique_id() if rank == 0 else None
+        import shmem
+
+        if not 0 <= rank < world or args.heap_size <= 0:
+            raise ValueError("SHMEM requires a rank in [0, world_size) and a positive heap_size")
+        status = shmem.set_conf_store_tls(False, "")
+        if status != 0:
+            raise RuntimeError(f"set_conf_store_tls failed with status {status}")
+        uid = shmem.aclshmem_get_unique_id() if rank == 0 else None
         if grouped:
             objects = [uid]
             dist.broadcast_object_list(objects, src=0)
             uid = objects[0]
-        runtime = upstream.tla_dist.distributed.ShmemRuntime(uid, rank, world, args.heap_size, device).initialize()
+        status = shmem.aclshmem_init_using_unique_id(rank, world, args.heap_size, uid)
+        if status != 0:
+            raise RuntimeError(f"aclshmem_init_using_unique_id failed with status {status}")
+        shmem_initialized = True
         initial = reference.initial_workspace(layout, workers, args.epoch)
         # 所有 rank 使用相同顺序、shape 和 dtype 分配五个对称窗口。
-        symmetric = {
-            name: runtime.symmetric_tensor(tuple(initial[name].shape), initial[name].dtype)
-            for name in ("packed", "routes", "counts", "expanded", "rank_sync")
-        }
+        for name in ("packed", "routes", "counts", "expanded", "rank_sync"):
+            symmetric[name] = shmem.aclshmem_create_tensor(
+                tuple(initial[name].shape), dtype=initial[name].dtype, device_id=device
+            )
         artifact = None
         for iteration in range(args.repeat):
             epoch = 0x80 | ((args.epoch - 0x80 + 2 * iteration) & 127)
@@ -220,9 +230,13 @@ def run(args, layout):
         return 0
     finally:
         try:
-            if runtime is not None:
+            if shmem_initialized:
                 torch.npu.synchronize()
-                runtime.finalize()
+                for tensor in reversed(symmetric.values()):
+                    shmem.aclshmem_free_tensor(tensor)
+                status = shmem.aclshmem_finalize()
+                if status != 0:
+                    raise RuntimeError(f"aclshmem_finalize failed with status {status}")
         finally:
             if grouped:
                 dist.destroy_process_group()

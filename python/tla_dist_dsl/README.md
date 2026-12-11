@@ -258,18 +258,50 @@ By default CATCCOS passes the live module to the CATLASS bridge. The bridge extr
 launch ABI and metadata for Python. Use `TlaDistCompile input.mlir -o lowered.mlir`
 for file-based lowering.
 
-Install the SHMEM Python package from the current submodule.
-`ShmemRuntime(transport="rdma"/"udma", qp_num=1)` converts UID bytes with
-`UniqueId.from_bytes()` and creates an `InitAttr`. It calls the public Python
-bindings `aclshmemx_set_attr_uniqueid_args` and `aclshmemx_set_qp_num`, then
-sets `option_attr.data_op_engine_type` and calls `aclshmemx_init_attr`.
-The default MTE path keeps SHMEM's four-argument Python UID initializer and
-ignores `qp_num`. Host and stream barriers also use SHMEM's public Python
-bindings. For RDMA/UDMA, all ranks must use the same QP count, and kernels
-must keep `0 <= qp_idx < qp_num`. Each `(pe, qp_idx)` is submitted and waited
-on sequentially by one AIV. UDMA QP APIs require `ACLSHMEM_RELAY_SUPPORT=OFF`;
-the build checks the available SHMEM configuration for this requirement.
-Older installed wheels must be replaced when updating the submodule.
+### Host-side SHMEM API
+
+Import `shmem` where the application initializes its devices. Install the
+Python wheel from the pinned SHMEM source, and use `shmem-config --diagnose`
+to check the installation. DSL imports and offline compilation do not require
+the SHMEM Python wheel.
+
+The `catccos.tla_dist.distributed` module and its runtime and error classes
+were removed. Migrate host calls to these public SHMEM APIs:
+
+| Former call | SHMEM Python API |
+| --- | --- |
+| `configure_store_tls(enabled, tls_info)` | `shmem.set_conf_store_tls(enabled, tls_info)` |
+| `get_unique_id()` | `shmem.aclshmem_get_unique_id()` returns raw bytes |
+| `initialize()` for MTE | `shmem.aclshmem_init_using_unique_id(rank, world_size, heap_bytes, uid)` |
+| `initialize()` for RDMA/UDMA | `shmem.aclshmemx_init_attr(shmem.InitMode.UNIQUEID, attr)` with the attributes below |
+| `symmetric_tensor(shape, dtype)` | `shmem.aclshmem_create_tensor(shape, dtype, device_id)` |
+| `free(tensor)` | `shmem.aclshmem_free_tensor(tensor)` |
+| `finalize()` | `shmem.aclshmem_finalize()` |
+| `barrier_all()` | `shmem.aclshmem_barrier_all()` |
+| `barrier_all_on_stream(stream)` | `shmem.aclshmemx_barrier_all_on_stream(int(stream.npu_stream))` for a torch NPU stream |
+| `ffts_config` | `shmem.get_ffts_config()` |
+
+Each process selects its local device before calling SHMEM. Check that TLS
+setup returns zero. Rank 0 generates a UID and distributes the exact returned
+bytes through the host control group. Pass the global rank, world size, heap
+bytes per PE and UID to MTE initialization. Check that initialization returns
+zero on all ranks before allocating symmetric tensors.
+
+RDMA and UDMA use `shmem.UniqueId.from_bytes(uid)` and `shmem.InitAttr()`.
+Call `shmem.aclshmemx_set_attr_uniqueid_args(rank, world_size, heap_bytes, native_uid, attr)`
+then `shmem.aclshmemx_set_qp_num(engine, qp_num)`, checking each return code.
+Use `shmem.OpEngineType.ROCE` for RDMA or `shmem.OpEngineType.UDMA` for UDMA.
+Set `attr.option_attr.data_op_engine_type = engine` before calling
+`shmem.aclshmemx_init_attr`. Use the same QP count on every rank and keep
+`0 <= qp_idx < qp_num`. Each `(pe, qp_idx)` is submitted and waited on
+sequentially by one AIV. UDMA QP APIs require `ACLSHMEM_RELAY_SUPPORT=OFF`.
+
+Allocate the same shapes and dtypes in the same order on every rank.
+After all ranks confirm device work has finished, free the original tensors
+in reverse allocation order, check the status from finalize, then destroy
+the host process group. The two barrier APIs and tensor free return `None`.
+For graph capture, queue the stream barrier before the kernel on the same
+ACL stream.
 
 For two nodes using UDMA within each node and RoCE between nodes, configure
 the SHMEM Python binding directly. On each rank, select the local device first

@@ -205,7 +205,10 @@ at least `ceil((D - 9) / 8)`: each padded 8-row tile produces eight requests,
 and HNS polls when `head - tail + 10 >= D`. Then quiet and compare all results.
 This keeps the default case count unchanged.
 
-RDMA/UDMA tests use `ShmemRuntime(..., qp_num=2)`. The `multi-qp/` cases
+RDMA/UDMA tests use `shmem.aclshmemx_init_attr` with the ROCE or UDMA engine
+and configure two queues with `shmem.aclshmemx_set_qp_num(engine, 2)`.
+See the [SHMEM Python API guide](../../README.md#host-side-shmem-api).
+The `multi-qp/` cases
 run two AIVs against the same PE, using sub-block indices 0 and 1 as their
 QPs and checking both destination tiles. These cover GET and PUT with separate queue indices.
 Submission and quiet share the same transport-specific parameters. Other cases use QP 0.

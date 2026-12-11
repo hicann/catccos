@@ -66,7 +66,6 @@ SWIZZLE = SwizzleParams()
 WORKSPACE_STAGES = 2
 
 CONTROL_PLANE_BACKEND = "gloo"
-SHMEM_UID_BUFFER_SIZE = 512
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_CACHE_DIR = EXAMPLE_DIR / "artifacts" / "runtime-cache"
 
@@ -928,24 +927,6 @@ def dump_tlair(
     return matmul_reduce_scatter.dump_mlir(type_args=_compile_only_args(swizzle, tiling, args=args))
 
 
-def _broadcast_shmem_uid(*, rank: int, torch: Any, dist: Any) -> bytes:
-    uid_tensor = torch.zeros(SHMEM_UID_BUFFER_SIZE, dtype=torch.uint8)
-    if rank == 0:
-        unique_id = tla_dist.distributed.get_unique_id()
-        if not isinstance(unique_id, (bytes, bytearray, memoryview)):
-            raise tla_dist.distributed.ShmemRuntimeError(
-                f"ACLSHMEM unique id must be bytes-like, got {type(unique_id).__name__}"
-            )
-        uid_bytes = bytes(unique_id)
-        if not uid_bytes or len(uid_bytes) > SHMEM_UID_BUFFER_SIZE:
-            raise tla_dist.distributed.ShmemRuntimeError(
-                f"invalid ACLSHMEM unique-id size: capacity={SHMEM_UID_BUFFER_SIZE}, actual={len(uid_bytes)}"
-            )
-        uid_tensor[: len(uid_bytes)].copy_(torch.tensor(list(uid_bytes), dtype=torch.uint8))
-    dist.broadcast(uid_tensor, src=0)
-    return bytes(uid_tensor.tolist())
-
-
 def run(
     args: argparse.Namespace,
     *,
@@ -973,17 +954,22 @@ def run(
         rank=rank,
         world_size=world_size,
     )
-    shmem_runtime = None
+    shmem_initialized = False
+    symmetric_workspace = None
     try:
-        tla_dist.distributed.configure_store_tls(False, "")
-        unique_id = _broadcast_shmem_uid(rank=rank, torch=torch, dist=dist)
-        shmem_runtime = tla_dist.distributed.ShmemRuntime(
-            uid=unique_id,
-            rank=rank,
-            world_size=world_size,
-            heap_size=args.heap_size,
-            device_id=local_rank,
-        ).initialize()
+        import shmem
+
+        if args.heap_size <= 0:
+            raise ValueError("SHMEM heap_size must be positive")
+        status = shmem.set_conf_store_tls(False, "")
+        if status != 0:
+            raise RuntimeError(f"set_conf_store_tls failed with status {status}")
+        uid = [shmem.aclshmem_get_unique_id() if rank == 0 else None]
+        dist.broadcast_object_list(uid, src=0)
+        status = shmem.aclshmem_init_using_unique_id(rank, world_size, args.heap_size, uid[0])
+        if status != 0:
+            raise RuntimeError(f"aclshmem_init_using_unique_id failed with status {status}")
+        shmem_initialized = True
 
         # torch_npu owns ACL and the current launch stream in this example.
         # Avoid a second tla.initialize()/finalize() lifecycle, which would
@@ -1020,9 +1006,10 @@ def run(
         b = torch.empty((args.k, args.n), dtype=dtypes[args.dtype_b], device="npu")
         a.uniform_(-1.0, 1.0)
         b.uniform_(-1.0, 1.0)
-        symmetric_workspace = shmem_runtime.symmetric_tensor(
+        symmetric_workspace = shmem.aclshmem_create_tensor(
             (symmetric_workspace_m, workspace_n),
-            torch.float32,
+            dtype=torch.float32,
+            device_id=local_rank,
         )
         output = torch.zeros((shard_m, args.n), dtype=dtypes[args.dtype_c], device="npu")
 
@@ -1065,7 +1052,7 @@ def run(
             # Load the compiled binary in the first warmup, before graph capture.
             # The remaining calls replay a graph containing both the device
             # barrier and kernel, so Python launch delay cannot fall between them.
-            shmem_runtime.barrier_all()
+            shmem.aclshmem_barrier_all()
             artifact(
                 ta,
                 tb,
@@ -1080,9 +1067,12 @@ def run(
             torch.npu.synchronize()
             dist.barrier()
             launch_stream = torch.npu.Stream()
+            stream_handle = int(launch_stream.npu_stream)
+            if stream_handle <= 0:
+                raise ValueError("stream must have a positive ACL stream handle")
             launch_graph = torch.npu.NPUGraph()
             with torch.npu.graph(launch_graph, stream=launch_stream, capture_error_mode="relaxed"):
-                shmem_runtime.barrier_all_on_stream(launch_stream.npu_stream)
+                shmem.aclshmemx_barrier_all_on_stream(stream_handle)
                 artifact(
                     ta,
                     tb,
@@ -1093,7 +1083,7 @@ def run(
                     tiling,
                     SWIZZLE,
                     block_num=aic_count,
-                    stream=launch_stream.npu_stream,
+                    stream=stream_handle,
                 )
             dist.barrier()
             for _ in range(warmup_iters + repeat_iters - 1):
@@ -1102,7 +1092,7 @@ def run(
                 launch_stream.synchronize()
         else:
             for _ in range(warmup_iters + repeat_iters):
-                shmem_runtime.barrier_all()
+                shmem.aclshmem_barrier_all()
                 artifact(
                     ta,
                     tb,
@@ -1171,8 +1161,13 @@ def run(
     finally:
         try:
             # Release SHMEM while torch_npu still owns a live device context.
-            if shmem_runtime is not None:
-                shmem_runtime.finalize()
+            if shmem_initialized:
+                torch.npu.synchronize()
+                if symmetric_workspace is not None:
+                    shmem.aclshmem_free_tensor(symmetric_workspace)
+                status = shmem.aclshmem_finalize()
+                if status != 0:
+                    raise RuntimeError(f"aclshmem_finalize failed with status {status}")
         finally:
             dist.destroy_process_group()
 

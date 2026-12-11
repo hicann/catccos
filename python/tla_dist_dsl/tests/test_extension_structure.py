@@ -31,7 +31,7 @@ def test_example_preserves_torch_owned_acl_lifecycle() -> None:
     source = _text("examples/fusion_ops/matmul_reduce_scatter.py")
     cleanup = source[source.index("    finally:", source.index("def run(")) :]
     assert "\n        tla.initialize(" not in source
-    assert cleanup.index("shmem_runtime.finalize()") < cleanup.index("dist.destroy_process_group()")
+    assert cleanup.index("shmem.aclshmem_finalize()") < cleanup.index("dist.destroy_process_group()")
 
 
 def test_top_level_build_is_opt_in() -> None:

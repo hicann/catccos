@@ -6,11 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""CATCCOS communication operations, compilation and SHMEM runtime."""
+"""CATCCOS communication operations, compilation and device bitcode."""
 
 from catlass.tla import Int8 as Char
 
-from . import amo, collective, direct, distributed, mem, params, rma
+from . import amo, collective, direct, mem, params, rma
 from ._version import __version__
 from .compiler import compile
 
@@ -27,7 +27,6 @@ __all__ = [  # noqa: PLE0604 - exports include device module APIs
     "collective",
     "compile",
     "direct",
-    "distributed",
     "mem",
     "params",
     "rma",

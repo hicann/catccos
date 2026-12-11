@@ -90,7 +90,7 @@ class Runtime:
         except Exception as exc:
             error = f"input synchronization failed: {type(exc).__name__}: {exc}"
         self.check_errors(error)
-        self.shmem.barrier_all()
+        self.shmem.aclshmem_barrier_all()
         error = None
         try:
             artifact(*args, block_num=1)
@@ -112,7 +112,9 @@ class Runtime:
         tensors = []
 
         def allocate(shape, dtype=None):
-            tensor = self.shmem.symmetric_tensor(shape, dtype or self.torch.float32)
+            tensor = self.shmem.aclshmem_create_tensor(
+                shape, dtype=dtype or self.torch.float32, device_id=self.device_id
+            )
             tensors.append(tensor)
             return tensor
 
@@ -123,7 +125,7 @@ class Runtime:
             self.torch.npu.synchronize()
             self.dist.barrier()
             for tensor in reversed(tensors):
-                self.shmem.free(tensor)
+                self.shmem.aclshmem_free_tensor(tensor)
 
 
 @contextmanager
@@ -138,7 +140,7 @@ def initialized_runtime():
             patch.dict(os.environ, CATLASS_DSL_CACHE_DIR=cache_dir),
         ):
             runtime = Runtime(torch)
-            shmem = None
+            shmem_initialized = False
             error = None
             try:
                 try:
@@ -150,33 +152,36 @@ def initialized_runtime():
                     device_name = torch.npu.get_device_name(local_rank)
                     if "950" not in device_name:
                         raise RuntimeError(f"communication kernels require Ascend 950, got {device_name}")
-                    tla_dist.distributed.configure_store_tls(False, "")
-                    uid = [tla_dist.distributed.get_unique_id() if runtime.rank == 0 else None]
+                    import shmem
+
+                    status = shmem.set_conf_store_tls(False, "")
+                    if status != 0:
+                        raise RuntimeError(f"set_conf_store_tls failed with status {status}")
+                    uid = [shmem.aclshmem_get_unique_id() if runtime.rank == 0 else None]
                 except Exception as exc:
                     error = f"setup failed: {type(exc).__name__}: {exc}"
                 runtime.check_errors(error)
                 runtime.dist.broadcast_object_list(uid, src=0)
                 error = None
                 try:
-                    shmem = tla_dist.distributed.ShmemRuntime(
-                        uid=uid[0],
-                        rank=runtime.rank,
-                        world_size=runtime.world_size,
-                        heap_size=64 * 1024 * 1024,
-                        device_id=local_rank,
-                        transport="mte",
-                    ).initialize()
+                    status = shmem.aclshmem_init_using_unique_id(
+                        runtime.rank, runtime.world_size, 64 * 1024 * 1024, uid[0]
+                    )
+                    if status != 0:
+                        raise RuntimeError(f"aclshmem_init_using_unique_id failed with status {status}")
                 except Exception as exc:
                     error = f"SHMEM initialization failed: {type(exc).__name__}: {exc}"
                 runtime.check_errors(error)
+                shmem_initialized = True
                 runtime.shmem = shmem
+                runtime.device_id = local_rank
                 yield runtime
             finally:
-                if shmem is not None:
-                    try:
-                        torch.npu.synchronize()
-                    finally:
-                        shmem.finalize()
+                if shmem_initialized:
+                    torch.npu.synchronize()
+                    status = shmem.aclshmem_finalize()
+                    if status != 0:
+                        raise RuntimeError(f"aclshmem_finalize failed with status {status}")
     finally:
         torch.distributed.destroy_process_group()
 
